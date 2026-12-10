@@ -11,6 +11,12 @@ requires-python = ">=3.12"
 license = "MIT"
 authors = [{name = "Euisuh Jeong"}]
 keywords = ["mcp", "caddy", "reverse-proxy", "homelab", "automation"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Systems Administration",
+]
 dependencies = [
   "fastmcp>=2.0.0",
   "httpx>=0.27.0",

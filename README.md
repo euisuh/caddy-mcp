@@ -40,6 +40,14 @@ MCP server for safely inspecting and operating a local Caddy admin API. Built fo
 
 ## Quick start
 
+Not published on PyPI. Run it straight from GitHub with [uv](https://docs.astral.sh/uv/) (Python 3.12+):
+
+```bash
+CADDY_ADMIN_URL=http://127.0.0.1:2019 uvx --from git+https://github.com/euisuh/caddy-mcp caddy-mcp
+```
+
+Or from a checkout:
+
 ```bash
 git clone https://github.com/euisuh/caddy-mcp.git
 cd caddy-mcp
@@ -89,7 +97,7 @@ The Compose file binds the MCP port to localhost and points at host Caddy's admi
 ## Safety model
 
 - Caddy's admin API is powerful. Keep it bound to loopback or an internal network.
-- This server does not expose credentials and does not persist tokens.
+- Credentials: Caddy's admin API is unauthenticated, so the server holds none for Caddy. The only secret it reads is the optional `MCP_BEARER_TOKEN` (SSE transport), taken from the environment and never written to disk. It reads no other files and makes requests only to `CADDY_ADMIN_URL`.
 - Mutating tools default to dry-run and return the exact method/path/value preview.
 - Set `CADDY_READ_ONLY=1` to remove the mutating tools entirely.
 - The SSE transport has no auth unless `MCP_BEARER_TOKEN` is set; the Compose file passes it through.
