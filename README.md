@@ -1,5 +1,13 @@
 # Caddy MCP
 
+<!-- mcp-name: io.github.euisuh/caddy-mcp -->
+
+[![CI](https://github.com/euisuh/caddy-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/euisuh/caddy-mcp/actions/workflows/ci.yml)
+[![Docker](https://github.com/euisuh/caddy-mcp/actions/workflows/docker.yml/badge.svg)](https://github.com/euisuh/caddy-mcp/actions/workflows/docker.yml)
+[![Python Package](https://github.com/euisuh/caddy-mcp/actions/workflows/python-package.yml/badge.svg)](https://github.com/euisuh/caddy-mcp/actions/workflows/python-package.yml)
+[![PyPI](https://img.shields.io/pypi/v/caddy-mcp-server)](https://pypi.org/project/caddy-mcp-server/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 MCP server for safely inspecting and operating a local Caddy admin API. Built for homelab and personal-infra workflows where an AI assistant should be able to inspect active routes, validate Caddyfile snippets, and preview admin-API mutations before applying them.
 
 ## Features
@@ -40,11 +48,13 @@ MCP server for safely inspecting and operating a local Caddy admin API. Built fo
 
 ## Quick start
 
-Not published on PyPI. Run it straight from GitHub with [uv](https://docs.astral.sh/uv/) (Python 3.12+):
+Run it from PyPI (package `caddy-mcp-server`) with [uv](https://docs.astral.sh/uv/) (Python 3.12+):
 
 ```bash
-CADDY_ADMIN_URL=http://127.0.0.1:2019 uvx --from git+https://github.com/euisuh/caddy-mcp caddy-mcp
+CADDY_ADMIN_URL=http://127.0.0.1:2019 uvx caddy-mcp-server
 ```
+
+Or install it with `pip install caddy-mcp-server`, which provides both the `caddy-mcp` and `caddy-mcp-server` commands.
 
 Or from a checkout:
 
@@ -68,7 +78,7 @@ MCP_TRANSPORT=sse MCP_HOST=127.0.0.1 MCP_PORT=8000 caddy-mcp
 Claude Code (stdio):
 
 ```bash
-claude mcp add caddy --env CADDY_ADMIN_URL=http://127.0.0.1:2019 -- caddy-mcp
+claude mcp add caddy --env CADDY_ADMIN_URL=http://127.0.0.1:2019 -- uvx caddy-mcp-server
 ```
 
 Claude Desktop (`claude_desktop_config.json`), using the `caddy-mcp` script from a virtualenv where the package is installed:
@@ -94,7 +104,27 @@ docker compose up --build
 
 The Compose file binds the MCP port to localhost and points at host Caddy's admin API via `host.docker.internal:2019`.
 
-## Safety model
+To use the published GHCR image instead of building locally, replace `build: .` with:
+
+```yaml
+    image: ghcr.io/euisuh/caddy-mcp:latest
+```
+
+## Releases
+
+Tagged releases (`vX.Y.Z`) publish the `caddy-mcp-server` package to PyPI via trusted publishing (`.github/workflows/publish.yml`) and multi-architecture Docker images to GitHub Container Registry:
+
+- `ghcr.io/euisuh/caddy-mcp:<version>` for tags such as `v0.1.0`
+- `ghcr.io/euisuh/caddy-mcp:<major>.<minor>` for semver tags
+- `ghcr.io/euisuh/caddy-mcp:latest` for the newest tagged release
+
+The publish workflow fails if the tag, `pyproject.toml`, `caddy_mcp.__version__` and `server.json` disagree on the version. The Docker workflow also builds pull requests without pushing an image, so packaging changes are validated before release.
+
+## Security
+
+Anything that can reach this MCP server can read Caddy's active config and, unless `CADDY_READ_ONLY` is set, replace it, patch it or stop Caddy.
+
+### Safety model
 
 - Caddy's admin API is powerful. Keep it bound to loopback or an internal network.
 - Credentials: Caddy's admin API is unauthenticated, so the server holds none for Caddy. The only secret it reads is the optional `MCP_BEARER_TOKEN` (SSE transport), taken from the environment and never written to disk. It reads no other files and makes requests only to `CADDY_ADMIN_URL`.
@@ -103,6 +133,16 @@ The Compose file binds the MCP port to localhost and points at host Caddy's admi
 - The SSE transport has no auth unless `MCP_BEARER_TOKEN` is set; the Compose file passes it through.
 - Use `load_config` and `patch_config` only after validating/adapting configs.
 - `stop_caddy` exists for completeness but also defaults to dry-run.
+
+### Deployment
+
+- Do not expose the MCP endpoint publicly.
+- Keep the Docker port bound to `127.0.0.1` unless you have another trusted network boundary.
+- Bare SSE runs bind to `127.0.0.1` by default; set `MCP_HOST=0.0.0.0` only behind a trusted network boundary.
+- Set `MCP_BEARER_TOKEN` for SSE deployments that can be reached by anything beyond the local machine, and configure clients to send `Authorization: Bearer YOUR_TOKEN`.
+- The container runs as a non-root user.
+
+See [SECURITY.md](SECURITY.md) for reporting and deployment guidance.
 
 ## Development
 
