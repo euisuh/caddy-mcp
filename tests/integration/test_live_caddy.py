@@ -128,6 +128,16 @@ def test_proxy_health_and_route_edits(live_caddy):
     live_caddy.patch_config(f"{path}/0", new_route, method="POST", dry_run=False, if_match=indexed["etag"])
     assert live_caddy.get_config(path)["config"] == indexed["after"]
 
+    element = live_caddy.get_config(f"{path}/0")
+    parent = live_caddy.get_config(path)
+    live_caddy.patch_config(f"{path}/1", {"handle": []}, dry_run=False)
+    assert live_caddy.get_config(f"{path}/0") == element
+    with pytest.raises(ValueError, match="parent or an ancestor ETag"):
+        live_caddy.patch_config(f"{path}/0", new_route, method="POST", dry_run=False, if_match=element["etag"])
+    with pytest.raises(CaddyAPIError, match="412.*Config changed"):
+        live_caddy.patch_config(f"{path}/0", new_route, method="POST", dry_run=False, if_match=parent["etag"])
+    assert live_caddy.get_config(path)["config"] == [route, {"handle": []}]
+
 
 def test_invalid_caddyfile_and_isolated_environment(monkeypatch):
     assert validate_caddyfile(":8080 {\n not_a_directive\n}")["valid"] is False

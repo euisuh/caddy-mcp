@@ -8,7 +8,13 @@ from urllib.parse import unquote
 import httpx
 
 from caddy_mcp.caddyfile import local_validation_enabled, validate_json_config
-from caddy_mcp.validation import normalize_admin_url, normalize_config_path, validate_json_object
+from caddy_mcp.validation import (
+    MAX_PREVIEW_BYTES,
+    bounded_json,
+    normalize_admin_url,
+    normalize_config_path,
+    validate_json_object,
+)
 
 ConfigMethod = Literal["PATCH", "PUT", "POST", "DELETE"]
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -67,7 +73,7 @@ class CaddyAdminClient:
             return {"ok": True}
         try:
             body = response.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             if allow_text and response.headers.get("content-type", "").split(";")[0] == "text/plain":
                 return {"ok": True, "body": response.text}
             raise CaddyAPIError(method, path, response.status_code, "Expected JSON response.") from None
@@ -90,19 +96,23 @@ class CaddyAdminClient:
 
     def diff_config(self, config: dict) -> dict[str, Any]:
         """Compare a candidate JSON config to the active config without applying it."""
+        bounded_json(validate_json_object(config, "config"))
         before, etag = self._root_config()
-        operations = list(islice(_diff(before, validate_json_object(config, "config")), 201))
-        return {"etag": etag, "patch": operations[:200], "truncated": len(operations) > 200}
+        bounded_json(before, limit=MAX_RESPONSE_BYTES)
+        result = {"etag": etag, **_config_diff(before, config)}
+        bounded_json(result, limit=MAX_PREVIEW_BYTES)
+        return result
 
     def load_config(
         self, config: dict, dry_run: bool = True, if_match: str | None = None, allow_admin_change: bool = False,
     ) -> Any:
-        config = validate_json_object(config, "config")
+        payload = bounded_json(validate_json_object(config, "config"))
         if if_match is not None and not if_match.startswith('"/config/ '):
             raise ValueError("load_config requires the root ETag from get_config")
         path = "/config/" if if_match else "/load"
         if dry_run or not allow_admin_change:
             before, etag = self._root_config()
+            bounded_json(before, limit=MAX_RESPONSE_BYTES)
             admin_before = {key: value for key, value in before.items() if key.casefold() == "admin"}
             admin_after = {key: value for key, value in config.items() if key.casefold() == "admin"}
             admin_changed = json.dumps(admin_before, sort_keys=True) != json.dumps(admin_after, sort_keys=True)
@@ -117,20 +127,23 @@ class CaddyAdminClient:
                 path, if_match = "/config/", etag
         if dry_run:
             validation = (
-                validate_json_config(json.dumps(config)) if local_validation_enabled()
+                validate_json_config(payload) if local_validation_enabled()
                 else {"valid": None, "stderr": "Enable CADDY_ENABLE_LOCAL_VALIDATION for trusted inputs."}
             )
-            return {
+            result = {
                 "dry_run": True, "method": "POST", "path": path, "config": config,
                 "etag": etag, "validation": validation, "warnings": warnings,
                 "changes": {
                     "added": sorted(config.keys() - before.keys()),
                     "removed": sorted(before.keys() - config.keys()),
-                    "changed": sorted(key for key in before.keys() & config.keys() if before[key] != config[key]),
+                    "changed": sorted(key for key in before.keys() & config.keys() if next(_diff(before[key], config[key]), None)),
                 },
             }
+            bounded_json(result, limit=MAX_PREVIEW_BYTES)
+            return result
         headers = {"If-Match": if_match} if if_match else {}
-        return self._request("POST", path, json=config, headers=headers)
+        headers["Content-Type"] = "application/json"
+        return self._request("POST", path, content=payload.encode("utf-8"), headers=headers)
 
     def patch_config(
         self, path: str, value: Any, dry_run: bool = True,
@@ -138,6 +151,9 @@ class CaddyAdminClient:
     ) -> Any:
         if method not in {"PATCH", "PUT", "POST", "DELETE"}:
             raise ValueError("Unsupported config mutation method")
+        payload = bounded_json(value)
+        if len(path) > 4096:
+            raise ValueError("Config path exceeds the 4096-character limit")
         clean = normalize_config_path(path)
         api_path = f"/config/{clean}"
         root_key = unquote(clean.partition("/")[0]).casefold()
@@ -193,10 +209,12 @@ class CaddyAdminClient:
                     after = before + value
                 elif isinstance(before, list) and method == "POST":
                     after = [*before, value]
-            return {
+            result = {
                 "dry_run": True, "method": method, "path": api_path, "value": value,
                 "before": before, "after": after, "etag": current["etag"], "warnings": warnings,
             }
+            bounded_json(result, limit=MAX_PREVIEW_BYTES)
+            return result
         headers = {"If-Match": if_match} if if_match else {}
         if if_match:
             scope = if_match.removeprefix('"').partition(" ")[0].rstrip("/")
@@ -205,10 +223,16 @@ class CaddyAdminClient:
                 scope != target and not target.startswith(f"{scope}/")
             ):
                 raise ValueError("if_match must cover the target config path.")
+            key = target.rpartition("/")[2]
+            # An index can identify an element even when the write changes its siblings.
+            if scope == target and method in {"POST", "PUT", "DELETE"} and (
+                key == "..." or (key.isascii() and key.isdecimal())
+            ):
+                raise ValueError("Array mutations require the parent or an ancestor ETag.")
         if method == "DELETE":
             return self._request(method, api_path, headers=headers)
         headers["Content-Type"] = "application/json"
-        return self._request(method, api_path, content=json.dumps(value, allow_nan=False), headers=headers)
+        return self._request(method, api_path, content=payload.encode("utf-8"), headers=headers)
 
     def stop(self, dry_run: bool = True) -> Any:
         if dry_run:
@@ -259,6 +283,22 @@ def _walk_handlers(
     for route in node.get("routes") or []:
         found.extend(_walk_handlers(route, hosts))
     return found
+
+
+def _config_diff(before: dict, after: dict) -> dict[str, Any]:
+    operations = list(islice(_diff(before, after), 201))
+    return {"patch": operations[:200], "truncated": len(operations) > 200}
+
+
+def diff_fleet(desired: dict, snapshots: dict[str, dict]) -> dict[str, Any]:
+    """Compare named snapshots with a shared desired config."""
+    if not 1 <= len(snapshots) <= 16:
+        raise ValueError("Provide 1 to 16 instance snapshots")
+    bounded_json({"desired": desired, "snapshots": snapshots})
+    instances = {name: _config_diff(config, desired) for name, config in sorted(snapshots.items())}
+    result = {"instances": instances, "drifted": [name for name, report in instances.items() if report["patch"]]}
+    bounded_json(result, limit=MAX_PREVIEW_BYTES)
+    return result
 
 
 def _diff(before: Any, after: Any, path: str = "") -> Iterator[dict[str, Any]]:

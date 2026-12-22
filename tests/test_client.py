@@ -230,3 +230,42 @@ def test_rejects_unrelated_etag_scope():
         CaddyAdminClient("http://caddy.test").patch_config(
             "logging", {}, dry_run=False, if_match='"/config/apps revision"',
         )
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
+def test_structural_array_edits_reject_element_etag(method):
+    client = CaddyAdminClient("http://caddy.test")
+    with pytest.raises(ValueError, match="parent or an ancestor ETag"):
+        client.patch_config("routes/%30", None, method=method, dry_run=False, if_match='"/config/routes/0 revision"')
+    client.close()
+
+
+@respx.mock
+def test_large_and_deep_candidates_are_rejected_before_admin_requests():
+    client = CaddyAdminClient("http://caddy.test")
+    deep = {}
+    for _ in range(70):
+        deep = {"child": deep}
+    with pytest.raises(ValueError, match="nesting limit"):
+        client.diff_config(deep)
+    value = "é" * (1024 * 1024)
+    for call in (lambda: client.patch_config("routes", value), lambda: client.load_config({"x": value})):
+        with pytest.raises(ValueError, match="size limit"):
+            call()
+    assert not respx.calls
+
+
+@respx.mock
+def test_preview_bounds_serialized_patch_result():
+    respx.get("http://caddy.test/config/routes").respond(json=["a" * (2 * 1024 * 1024)])
+    client = CaddyAdminClient("http://caddy.test")
+    with pytest.raises(ValueError, match="size limit"):
+        client.patch_config("routes/0", "another", method="POST")
+
+
+@respx.mock
+def test_load_preview_distinguishes_boolean_from_number(monkeypatch):
+    monkeypatch.delenv("CADDY_ENABLE_LOCAL_VALIDATION", raising=False)
+    respx.get("http://caddy.test/config/").respond(json={"items": [True]})
+    client = CaddyAdminClient("http://caddy.test")
+    assert client.load_config({"items": [1]})["changes"]["changed"] == ["items"]

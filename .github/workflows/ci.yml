@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -42,6 +43,11 @@ jobs:
       - run: pytest -q
       - run: python -m build --sdist --wheel
       - run: twine check dist/*
+      - name: Smoke-test registry launch from the built wheel
+        if: matrix.python-version == '3.12'
+        run: |
+          pip install uv
+          python tests/smoke_registry.py dist/*.whl
       - name: Build hash-locked Docker image
         if: matrix.python-version == '3.12'
         run: docker build .

@@ -9,7 +9,8 @@ from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Any
 
-MAX_CONFIG_BYTES = 1024 * 1024
+from caddy_mcp.validation import MAX_CONFIG_BYTES, MAX_PREVIEW_BYTES, bounded_json, validate_json_object
+
 _caddy_slots = BoundedSemaphore(2)
 
 
@@ -85,11 +86,21 @@ def validate_caddyfile(caddyfile: str) -> dict[str, Any]:
 
 def adapt_caddyfile(caddyfile: str, dry_run: bool = False) -> dict[str, Any]:
     if dry_run:
-        return {"dry_run": True, "command": ["caddy", "adapt", "--config", "<tempfile>", "--adapter", "caddyfile"], "caddyfile": caddyfile}
+        if len(caddyfile) > MAX_CONFIG_BYTES or len(caddyfile.encode("utf-8")) > MAX_CONFIG_BYTES:
+            raise ValueError("Config exceeds the 1 MiB input limit")
+        result = {"dry_run": True, "command": ["caddy", "adapt", "--config", "<tempfile>", "--adapter", "caddyfile"], "caddyfile": caddyfile}
+        bounded_json(result, limit=MAX_PREVIEW_BYTES)
+        return result
     completed = _run_caddy(["adapt"], caddyfile)
     if completed.returncode != 0:
-        return {"ok": False, "stdout": completed.stdout, "stderr": completed.stderr, "returncode": completed.returncode}
+        result = {"ok": False, "stdout": completed.stdout, "stderr": completed.stderr, "returncode": completed.returncode}
+        bounded_json(result, limit=MAX_PREVIEW_BYTES)
+        return result
     try:
-        return {"ok": True, "config": json.loads(completed.stdout)}
-    except ValueError:
-        return {"ok": False, "stdout": completed.stdout, "stderr": "caddy adapt output was not JSON", "returncode": 0}
+        config = validate_json_object(json.loads(completed.stdout), "adapted config")
+    except (ValueError, RecursionError):
+        result = {"ok": False, "stdout": completed.stdout, "stderr": "caddy adapt output was not JSON", "returncode": 0}
+        bounded_json(result, limit=MAX_PREVIEW_BYTES)
+        return result
+    bounded_json(config)
+    return {"ok": True, "config": config}

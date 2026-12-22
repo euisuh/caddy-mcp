@@ -2,6 +2,8 @@ import os
 from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import patch
 
+import pytest
+
 from caddy_mcp.caddyfile import adapt_caddyfile, validate_caddyfile
 
 
@@ -10,6 +12,18 @@ def test_adapt_caddyfile_dry_run_returns_command_preview():
     assert result["dry_run"] is True
     assert result["command"][:2] == ["caddy", "adapt"]
 
+
+def test_adapt_preview_rejects_oversized_input():
+    with pytest.raises(ValueError, match="input limit"):
+        adapt_caddyfile("é" * (1024 * 1024), dry_run=True)
+
+
+def test_adapt_rejects_deep_json_output():
+    output = '{"x":' * 70 + 'null' + '}' * 70
+    completed = CompletedProcess(["adapt"], 0, stdout=output, stderr="")
+    with patch("caddy_mcp.caddyfile._run_caddy", return_value=completed):
+        with pytest.raises(ValueError, match="nesting limit"):
+            adapt_caddyfile("x")
 
 def test_validate_caddyfile_uses_caddy_binary():
     completed = type("Completed", (), {"returncode": 0, "stdout": "", "stderr": "valid"})()

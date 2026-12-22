@@ -13,6 +13,7 @@ BASE = "http://caddy.test"
 ALL_TOOLS = {
     "get_config",
     "diff_config",
+    "diff_fleet",
     "doctor",
     "list_reverse_proxy_upstreams",
     "get_upstream_health",
@@ -23,6 +24,7 @@ ALL_TOOLS = {
     "stop_caddy",
 }
 MUTATING = {"load_config", "patch_config", "stop_caddy"}
+PROVISIONING = {"validate_caddyfile_text"}
 
 CONFIG = {
     "apps": {
@@ -64,7 +66,8 @@ async def test_tool_registry():
     async with Client(build_server()) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
         assert tools.keys() == ALL_TOOLS
-        assert all(tools[name].annotations.readOnlyHint for name in ALL_TOOLS - MUTATING)
+        assert all(tools[name].annotations.readOnlyHint for name in ALL_TOOLS - MUTATING - PROVISIONING)
+        assert tools["validate_caddyfile_text"].annotations is None
         assert all(tools[name].annotations.destructiveHint for name in MUTATING)
         assert tools["stop_caddy"].annotations.idempotentHint is False
 
@@ -73,7 +76,7 @@ async def test_tool_registry():
 async def test_read_only_hides_mutating_tools(monkeypatch):
     monkeypatch.setenv("CADDY_READ_ONLY", "1")
     async with Client(build_server()) as client:
-        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING
+        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING - PROVISIONING
 
 
 @pytest.mark.asyncio
@@ -275,7 +278,28 @@ def test_read_only_accepts_on_and_rejects_typos(monkeypatch):
 async def test_read_only_on_hides_mutations(monkeypatch):
     monkeypatch.setenv("CADDY_READ_ONLY", "on")
     async with Client(build_server()) as client:
-        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING
+        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING - PROVISIONING
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_fleet_drift_proposes_offline_remediation_in_read_only_mode(monkeypatch):
+    monkeypatch.setenv("CADDY_READ_ONLY", "1")
+    desired = {"logging": {"level": "INFO"}}
+    result = await call("diff_fleet", {
+        "desired": desired,
+        "snapshots": {"west": {"logging": {"level": "DEBUG"}}, "east": desired},
+    })
+    assert result == {
+        "drifted": ["west"],
+        "instances": {
+            "east": {"patch": [], "truncated": False},
+            "west": {"patch": [{"op": "replace", "path": "/logging/level", "value": "INFO"}], "truncated": False},
+        },
+    }
+    assert not respx.calls
+    with pytest.raises(ToolError, match="1 to 16"):
+        await call("diff_fleet", {"desired": desired, "snapshots": {}})
 
 
 @pytest.mark.asyncio

@@ -25,6 +25,7 @@ Inspect routes and upstream health from your MCP client. Preview changes before 
 | `validate_caddyfile_text` | Validate a trusted Caddyfile with the local Caddy binary |
 | `adapt_caddyfile_text` | Convert a trusted Caddyfile to JSON |
 | `diff_config` | Compare candidate JSON or trusted Caddyfile text to live config and return a JSON Patch |
+| `diff_fleet` | Compare named config snapshots against a shared JSON baseline and propose per-instance patches |
 | `load_config` | Preview validation and top-level changes, or replace the active config |
 | `patch_config` | Preview or edit a node: PATCH replaces, PUT creates or inserts, POST sets or appends, DELETE removes (pass `null` as value) |
 | `stop_caddy` | Preview or stop Caddy |
@@ -36,7 +37,7 @@ MCP resources `caddy://config` and `caddy://upstreams` expose active config and 
 | Variable | Default | Effect |
 |---|---|---|
 | `CADDY_ADMIN_URL` | `http://127.0.0.1:2019` | Caddy admin API base URL |
-| `CADDY_READ_ONLY` | `0` | `1` hides mutation tools. Compose defaults to `1`. |
+| `CADDY_READ_ONLY` | `0` | `1` hides mutation and provisioning validation tools. Compose defaults to `1`. |
 | `CADDY_REQUIRE_ETAG` | `1` in write mode | Requires `if_match` to apply `load_config` and `patch_config`. |
 | `CADDY_ENABLE_LOCAL_VALIDATION` | unset | `1` enables local Caddyfile tools and JSON validation in load previews for trusted inputs |
 | `MCP_TRANSPORT` | `stdio` | `stdio`, Streamable HTTP (`http`), or legacy `sse` |
@@ -47,6 +48,22 @@ MCP resources `caddy://config` and `caddy://upstreams` expose active config and 
 Boolean settings for read-only mode and ETag enforcement accept `1/0`, `true/false`, `yes/no`, and `on/off`. Invalid values stop startup.
 
 Opt-in local validation requires a POSIX shell and a `caddy` binary on `PATH`. Match the binary's modules to the target Caddy instance. A load preview reports `validation.valid: null` when local validation is disabled.
+
+## Fleet drift review
+
+Keep a desired JSON config in version control. Collect each instance's active `config` with `get_config` from its own MCP connection, then pass the configs to `diff_fleet` under stable instance names.
+
+```json
+{
+  "desired": {"logging": {"logs": {"default": {"level": "INFO"}}}},
+  "snapshots": {
+    "edge-west": {"logging": {"logs": {"default": {"level": "DEBUG"}}}},
+    "edge-east": {"logging": {"logs": {"default": {"level": "INFO"}}}}
+  }
+}
+```
+
+This call reports `edge-west` as drifted and proposes replacing `/logging/logs/default/level` with `INFO`. The tool compares up to 16 snapshots offline, including in read-only mode. Each patch contains at most 200 operations and reports whether it was truncated. Review the proposals before applying changes through each instance's ETag-protected workflow. Compare full snapshots against a baseline shared by those instances.
 
 ## Quick start
 
@@ -141,7 +158,8 @@ If Caddy is already on a private Docker network, connect the sidecar to that net
 ## Safety model
 
 - Mutation tools default to previews. Keep `CADDY_READ_ONLY=1` for inspection-only deployments.
-- Applies require an ETag by default. Pass a root ETag to `load_config` or an ETag from the affected config scope to `patch_config`. A stale ETag causes HTTP 412. Read again before retrying. Indexed POST appends to the parent array and returns its ETag in the preview. Guarded full replacements use Caddy's `/config/` endpoint. [Caddy API concurrency documentation](https://caddyserver.com/docs/api#concurrent-config-changes)
+- Applies require an ETag by default. Pass a root ETag to `load_config` or an ETag from the affected config scope to `patch_config`. Indexed inserts, appends, and deletes need an ETag for the array or an ancestor. Use the ETag returned by the preview. A stale ETag causes HTTP 412. Read again before retrying. Guarded full replacements use Caddy's `/config/` endpoint. [Caddy API concurrency documentation](https://caddyserver.com/docs/api#concurrent-config-changes)
+- Candidate JSON and Caddyfile text are limited to 1 MiB, including the combined fleet input. JSON nesting is capped at 64 levels and serialized previews at 4 MiB.
 - Previews warn when a change could disrupt the admin API. Pass `allow_admin_change=True` to apply an admin change or edit the config root with `patch_config`. Use `load_config` to replace the root while preserving the admin settings.
 - Leave local validation disabled for untrusted input. The subprocess has a scrubbed environment, a temporary home and working directory, a 15-second timeout, and caps on input, output and concurrent checks. Caddy can still read files accessible to its OS user and provision modules during validation.
 - Admin requests ignore environment proxy settings and reject redirects. Responses must be uncompressed and are capped at 16 MiB. Error responses expose at most 500 characters from Caddy's JSON `error` field. Treat config, validation output, and errors as sensitive.
@@ -155,6 +173,7 @@ ruff check .
 pytest -q
 python -m build --sdist --wheel
 twine check dist/*
+python tests/smoke_registry.py dist/*.whl  # requires uvx on PATH
 ```
 
 Refresh the Linux dependency lock when container dependencies change:
@@ -195,7 +214,7 @@ Before pushing the first release tag:
 2. Add a pending PyPI Trusted Publisher for project `caddy-mcp-server`, repository `euisuh/caddy-mcp`, workflow `release.yml`, and environment `pypi`.
 3. Match the version in `pyproject.toml`, `caddy_mcp/__init__.py`, and `server.json`, then push the new `v<version>` tag.
 
-The overlapping release draft was closed in favor of `release.yml`. The workflow builds distributions without publishing credentials, then publishes to PyPI. GHCR, GitHub Releases, and the MCP Registry publish after PyPI succeeds. After publication, install with `uvx --from caddy-mcp-server caddy-mcp`.
+Release runs CI against the tagged commit before building with the hash-locked dependencies in `requirements-release.txt`. The workflow builds distributions without publishing credentials, then publishes to PyPI. GHCR, GitHub Releases, and the MCP Registry publish after PyPI succeeds. After publication, launch with `uvx caddy-mcp-server`.
 
 ## License
 

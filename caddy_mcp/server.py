@@ -11,7 +11,7 @@ from starlette.middleware import Middleware
 
 from caddy_mcp.auth import AllowedHostsMiddleware, BearerTokenAuthMiddleware, HealthCheckMiddleware
 from caddy_mcp.caddyfile import adapt_caddyfile, local_validation_enabled, validate_caddyfile
-from caddy_mcp.client import CaddyAdminClient, CaddyAPIError, ConfigMethod
+from caddy_mcp.client import CaddyAdminClient, CaddyAPIError, ConfigMethod, diff_fleet
 
 
 def _boolean_setting(name: str, default: bool = False) -> bool:
@@ -97,12 +97,13 @@ def build_server() -> FastMCP:
         failures = [upstream for upstream in health if upstream.get("fails", 0) > 0]
         return {"ok": not failures, "routes": routes, "failing_upstreams": failures}
 
-    if local_validation:
-        @mcp.tool(annotations={"readOnlyHint": True})
+    if local_validation and not read_only:
+        @mcp.tool
         def validate_caddyfile_text(caddyfile: str) -> dict[str, Any]:
             """Provision a trusted Caddyfile locally for validation without loading it."""
             return validate_caddyfile(caddyfile)
 
+    if local_validation:
         @mcp.tool(annotations={"readOnlyHint": True})
         def adapt_caddyfile_text(caddyfile: str, dry_run: bool = False) -> dict[str, Any]:
             """Convert a trusted Caddyfile to JSON."""
@@ -121,6 +122,8 @@ def build_server() -> FastMCP:
                 return adapted
             config = adapted["config"]
         return client.diff_config(config)
+
+    mcp.tool(annotations={"readOnlyHint": True})(diff_fleet)
 
     if not read_only:
         @mcp.tool(annotations={"destructiveHint": True})
