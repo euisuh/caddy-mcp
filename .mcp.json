@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "caddy": {"command": "uv", "args": ["run", "caddy-mcp"], "env": {"CADDY_READ_ONLY": "1", "MCP_TRANSPORT": "stdio"}}
+  }
+}

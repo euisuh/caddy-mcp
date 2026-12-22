@@ -1,42 +1,69 @@
 # Caddy MCP
 
+<!-- mcp-name: io.github.euisuh/caddy-mcp -->
+
+[![CI](https://github.com/euisuh/caddy-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/euisuh/caddy-mcp/actions/workflows/ci.yml)
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-blue)](pyproject.toml)
+[![MIT license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 MCP server for safely inspecting and operating a local Caddy admin API. Built for homelab and personal-infra workflows where an AI assistant should be able to inspect active routes, validate Caddyfile snippets, and preview admin-API mutations before applying them.
 
-## Features
+## Why Caddy MCP?
 
-- FastMCP stdio and SSE transports.
-- Safe default Caddy admin URL: `http://127.0.0.1:2019`.
-- Read-only tools for active config and reverse-proxy upstream inventory.
-- Caddyfile validation/adaptation helpers using the local `caddy` binary.
-- Mutating tools default to `dry_run=true`.
-- Redacted admin API errors.
-- Optional `CADDY_READ_ONLY` mode (mutating tools not registered) and `MCP_BEARER_TOKEN` for SSE.
-- Installable package layout, Dockerfile, Compose sidecar, CI, tests, and client examples.
+Inspect routes and upstream health from your MCP client. Preview changes before applying them, pass the ETag to protect against concurrent edits, or expose only inspection tools in read-only mode.
+
+![Terminal demo of a Caddy health check, a log-level preview and apply, and a 412 on replay with the old ETag](docs/demo.gif)
 
 ## Tools
 
-| Tool | Purpose | Mutates |
-|---|---|---:|
-| `get_config` | Read active JSON config, optionally below `/config/{path}` | no |
-| `list_reverse_proxy_upstreams` | Summarize host matchers and `reverse_proxy` upstreams | no |
-| `get_upstream_health` | Live upstream status (`address`, `num_requests`, `fails`) from `GET /reverse_proxy/upstreams` | no |
-| `validate_caddyfile_text` | Validate Caddyfile text with `caddy validate` | no |
-| `adapt_caddyfile_text` | Convert Caddyfile text to JSON; dry-run preview by default | no |
-| `load_config` | Replace active config with `POST /load` | yes, unless dry-run |
-| `patch_config` | Patch one config path with `PATCH /config/{path}` | yes, unless dry-run |
-| `stop_caddy` | Stop Caddy with `POST /stop` | yes, unless dry-run |
+| Tool | Purpose |
+|---|---|
+| `get_config` | Read `{config, etag}` for the root or a config subpath |
+| `list_reverse_proxy_upstreams` | List proxy routes, host matchers, and upstreams |
+| `get_upstream_health` | Read recorded upstream requests and failures |
+| `doctor` | Check Caddy connectivity and report proxy routes and upstreams with recorded failures |
+| `validate_caddyfile_text` | Validate a trusted Caddyfile with the local Caddy binary |
+| `adapt_caddyfile_text` | Convert a trusted Caddyfile to JSON |
+| `diff_config` | Compare candidate JSON or trusted Caddyfile text to live config and return a JSON Patch |
+| `diff_fleet` | Compare named config snapshots against a shared JSON baseline and propose per-instance patches |
+| `load_config` | Preview validation and top-level changes, or replace the active config |
+| `patch_config` | Preview or edit a node: PATCH replaces, PUT creates or inserts, POST sets or appends, DELETE removes (pass `null` as value) |
+| `stop_caddy` | Preview or stop Caddy |
+
+MCP resources `caddy://config` and `caddy://upstreams` expose active config and upstream health.
 
 ## Configuration
 
 | Variable | Default | Effect |
 |---|---|---|
-| `CADDY_ADMIN_URL` | `http://127.0.0.1:2019` | Caddy admin API base URL (http or https) |
-| `CADDY_READ_ONLY` | unset | `1`/`true`/`yes`: do not register `load_config`, `patch_config`, `stop_caddy` |
-| `MCP_TRANSPORT` | `stdio` | `stdio` or `sse` |
-| `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8000` | SSE bind address |
-| `MCP_BEARER_TOKEN` | unset | SSE only: require `Authorization: Bearer <token>`; `/healthz` stays open |
+| `CADDY_ADMIN_URL` | `http://127.0.0.1:2019` | Caddy admin API base URL |
+| `CADDY_READ_ONLY` | `0` | `1` hides mutation and provisioning validation tools. Compose defaults to `1`. |
+| `CADDY_REQUIRE_ETAG` | `1` in write mode | Requires `if_match` to apply `load_config` and `patch_config`. |
+| `CADDY_ENABLE_LOCAL_VALIDATION` | unset | `1` enables local Caddyfile tools and JSON validation in load previews for trusted inputs |
+| `MCP_TRANSPORT` | `stdio` | `stdio`, Streamable HTTP (`http`), or legacy `sse` |
+| `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8000` | HTTP/SSE bind address and port |
+| `MCP_ALLOWED_HOSTS` | unset | Comma-separated extra HTTP authorities, such as `mcp.example.com,proxy.local:8443`. Include the port when clients send one. |
+| `MCP_BEARER_TOKEN` | unset | Required for non-loopback binds. Authenticate with `Authorization: Bearer <token>`. |
 
-`validate_caddyfile_text` and `adapt_caddyfile_text(dry_run=false)` shell out to a `caddy` binary on `PATH`; if it is missing they return an error result instead of raising.
+Boolean settings for read-only mode and ETag enforcement accept `1/0`, `true/false`, `yes/no`, and `on/off`. Invalid values stop startup.
+
+Opt-in local validation requires a POSIX shell and a `caddy` binary on `PATH`. Match the binary's modules to the target Caddy instance. A load preview reports `validation.valid: null` when local validation is disabled.
+
+## Fleet drift review
+
+Keep a desired JSON config in version control. Collect each instance's active `config` with `get_config` from its own MCP connection, then pass the configs to `diff_fleet` under stable instance names.
+
+```json
+{
+  "desired": {"logging": {"logs": {"default": {"level": "INFO"}}}},
+  "snapshots": {
+    "edge-west": {"logging": {"logs": {"default": {"level": "DEBUG"}}}},
+    "edge-east": {"logging": {"logs": {"default": {"level": "INFO"}}}}
+  }
+}
+```
+
+This call reports `edge-west` as drifted and proposes replacing `/logging/logs/default/level` with `INFO`. The tool compares up to 16 snapshots offline, including in read-only mode. Each patch contains at most 200 operations and reports whether it was truncated. Review the proposals before applying changes through each instance's ETag-protected workflow. Compare full snapshots against a baseline shared by those instances.
 
 ## Quick start
 
@@ -57,10 +84,11 @@ pip install -e .
 CADDY_ADMIN_URL=http://127.0.0.1:2019 caddy-mcp
 ```
 
-For SSE sidecar mode:
+For Streamable HTTP:
 
 ```bash
-MCP_TRANSPORT=sse MCP_HOST=127.0.0.1 MCP_PORT=8000 caddy-mcp
+MCP_TRANSPORT=http caddy-mcp
+claude mcp add --transport http caddy http://127.0.0.1:8000/mcp
 ```
 
 ## Client configuration
@@ -86,23 +114,60 @@ Claude Desktop (`claude_desktop_config.json`), using the `caddy-mcp` script from
 
 Drop `CADDY_READ_ONLY` to expose the dry-run-by-default mutating tools. More in [`examples/`](examples/).
 
+## Example session
+
+This MCP session against a test fixture changes one proxy upstream. Pass the ETag from the preview into the apply call.
+
+```text
+> list_reverse_proxy_upstreams({})
+[{"server":"demo","route_index":0,"hosts":["app.home.lan"],"upstreams":[{"dial":"app:3000"}]}]
+
+> patch_config({"path":"apps/http/servers/demo/routes/0/handle/0/upstreams/0/dial","value":"app:4000"})
+{"dry_run":true,"method":"PATCH","path":"/config/apps/http/servers/demo/routes/0/handle/0/upstreams/0/dial","value":"app:4000","before":"app:3000","after":"app:4000","etag":"\"/config/apps/http/servers/demo/routes/0/handle/0/upstreams/0/dial be52e21e\"","warnings":[]}
+
+> patch_config({"path":"apps/http/servers/demo/routes/0/handle/0/upstreams/0/dial","value":"app:4000","dry_run":false,"if_match":"\"/config/apps/http/servers/demo/routes/0/handle/0/upstreams/0/dial be52e21e\""})
+{"ok":true}
+
+> get_upstream_health({})
+[{"address":"app:4000","num_requests":0,"fails":0}]
+```
+
+To review config drift, pass `config` or `caddyfile_text` to `diff_config`. Caddyfile adaptation requires local validation to be enabled and expects trusted input. The result contains the root ETag and up to 200 RFC 6902 operations. When `truncated` is true, the list is partial. Apply the full candidate with `load_config` and the returned ETag.
+
 ## Docker sidecar
+
+The sidecar includes Caddy, serves Streamable HTTP on `http://127.0.0.1:8000/mcp`, and defaults to read-only. Export a strong `MCP_BEARER_TOKEN` before starting it.
+
+For Caddy running on the Docker host, make its admin endpoint reachable only from the sidecar's network. Bind to the Docker-facing interface if possible. If you bind to all interfaces, firewall TCP 2019 before starting Caddy and allow only the loopback and sidecar interfaces or networks. The admin endpoint has no built-in auth in this setup.
+
+```caddyfile
+{
+    admin 0.0.0.0:2019 {
+        origins host.docker.internal:2019 localhost:2019 127.0.0.1:2019
+    }
+}
+```
 
 ```bash
 docker compose up --build
+claude mcp add --transport http caddy http://127.0.0.1:8000/mcp --header "Authorization: Bearer $MCP_BEARER_TOKEN"
 ```
 
-The Compose file binds the MCP port to localhost and points at host Caddy's admin API via `host.docker.internal:2019`.
+If Caddy is already on a private Docker network, connect the sidecar to that network and set `CADDY_ADMIN_URL` and Caddy's allowed origins to match its service name and port. After the first image is published, set `CADDY_MCP_IMAGE=ghcr.io/euisuh/caddy-mcp:<tag>` and use `docker compose up --no-build --pull always`.
 
 ## Safety model
 
-- Caddy's admin API is powerful. Keep it bound to loopback or an internal network.
-- Credentials: Caddy's admin API is unauthenticated, so the server holds none for Caddy. The only secret it reads is the optional `MCP_BEARER_TOKEN` (SSE transport), taken from the environment and never written to disk. It reads no other files and makes requests only to `CADDY_ADMIN_URL`.
-- Mutating tools default to dry-run and return the exact method/path/value preview.
-- Set `CADDY_READ_ONLY=1` to remove the mutating tools entirely.
-- The SSE transport has no auth unless `MCP_BEARER_TOKEN` is set; the Compose file passes it through.
-- Use `load_config` and `patch_config` only after validating/adapting configs.
-- `stop_caddy` exists for completeness but also defaults to dry-run.
+- Mutation tools default to previews. Keep `CADDY_READ_ONLY=1` for inspection-only deployments.
+- Applies require an ETag by default. Pass a root ETag to `load_config` and use the preview ETag for `patch_config`. For paths with numeric segments, the preview uses a single snapshot of the scope before the first numeric segment. This protects indexed writes against reordering in the outermost array and also covers numeric object keys conservatively. That scope or an ancestor is required for guarded applies. A stale ETag causes HTTP 412. Read again before retrying. Guarded full replacements use Caddy's `/config/` endpoint. [Caddy API concurrency documentation](https://caddyserver.com/docs/api#concurrent-config-changes)
+- Candidate JSON and Caddyfile text are limited to 1 MiB, including the combined fleet input. JSON nesting is capped at 64 levels. Serialized previews and proxy inventories are capped at 4 MiB.
+- Previews warn when a change could disrupt the admin API. Pass `allow_admin_change=True` to apply an admin change or edit the config root with `patch_config`. Use `load_config` to replace the root while preserving the admin settings.
+- Leave local validation disabled for untrusted input. The subprocess has a scrubbed environment, a temporary home and working directory, a 15-second timeout, and caps on input, output and concurrent checks. Caddy can still read files accessible to its OS user and provision modules during validation.
+- Admin requests ignore environment proxy settings and reject redirects. Responses must be uncompressed and are capped at 16 MiB. Error responses expose at most 500 characters from Caddy's JSON `error` field. Treat config, validation output, and errors as sensitive.
+- HTTP/SSE requests require an allowed Host and, when sent, an allowed Origin. The default authorities are `localhost`, `127.0.0.1`, and `[::1]` at the configured port. Bearer auth applies to MCP endpoints when configured. `/healthz` requires an allowed Host and accepts requests without a token.
+
+## Offline policy checks
+
+`caddy-policy-scan caddy.json > caddy.sarif` checks a local Caddy JSON file for wildcard admin listeners and disabled upstream TLS certificate verification. See the [policy scanner guide](docs/policy-scan.md) for GitHub code scanning and CI exit codes.
 
 ## Development
 
@@ -112,7 +177,18 @@ ruff check .
 pytest -q
 python -m build --sdist --wheel
 twine check dist/*
+python tests/smoke_registry.py dist/*.whl  # requires uvx on PATH
 ```
+
+Refresh the Linux dependency lock when container dependencies change:
+
+```bash
+printf '%s\n' 'setuptools>=77,<83' | uv pip compile pyproject.toml - \
+  --python-version 3.12 --python-platform linux --generate-hashes --output-file requirements-container.txt
+docker build .
+```
+
+Run `vhs docs/demo.tape` from the checkout with the development environment active and Caddy on `PATH` to record the same MCP session against an isolated live Caddy. The checked-in preview uses a mocked admin API.
 
 ## Live smoke against a local Caddy
 
@@ -131,6 +207,18 @@ async def main():
 asyncio.run(main())
 PY
 ```
+
+## Releases
+
+The `v0.1.0` tag predates release CI. The first automated release uses `v0.2.0`. See [the changelog](CHANGELOG.md).
+
+Before pushing the first release tag:
+
+1. Create the `pypi` GitHub environment.
+2. Add a pending PyPI Trusted Publisher for project `caddy-mcp-server`, repository `euisuh/caddy-mcp`, workflow `release.yml`, and environment `pypi`.
+3. Match the version in `pyproject.toml`, `caddy_mcp/__init__.py`, and `server.json`, then push the new `v<version>` tag.
+
+Release runs CI against the tagged commit before building with the hash-locked dependencies in `requirements-release.txt`. The workflow builds distributions without publishing credentials, then publishes to PyPI. GHCR, GitHub Releases, and the MCP Registry publish after PyPI succeeds. After publication, launch with `uvx caddy-mcp-server`.
 
 ## License
 
