@@ -30,6 +30,7 @@ Issues = "https://github.com/euisuh/caddy-mcp/issues"
 [project.scripts]
 caddy-mcp = "caddy_mcp.server:main"
 caddy-mcp-server = "caddy_mcp.server:main"
+caddy-policy-scan = "caddy_mcp.policy:main"
 
 [tool.setuptools.packages.find]
 include = ["caddy_mcp", "caddy_mcp.*"]

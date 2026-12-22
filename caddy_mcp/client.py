@@ -156,15 +156,42 @@ class CaddyAdminClient:
             raise ValueError("Config path exceeds the 4096-character limit")
         clean = normalize_config_path(path)
         api_path = f"/config/{clean}"
+        segments = clean.split("/")
+        # Numeric object keys also use the broader scope because they can become array indices.
+        array_scope = next((
+            f"/config/{'/'.join(segments[:index])}"
+            for index, segment in enumerate(map(unquote, segments))
+            if segment.isascii() and segment.isdecimal()
+        ), None)
         root_key = unquote(clean.partition("/")[0]).casefold()
         warnings = [ADMIN_CHANGE_WARNING] if root_key in {"", "admin", "..."} else []
         if warnings and not dry_run and not allow_admin_change:
             raise ValueError(ADMIN_CHANGE_WARNING)
         if dry_run:
+            snapshot = self._request("GET", array_scope, with_etag=True) if array_scope else None
+
+            def read(subpath: str) -> dict[str, Any]:
+                if snapshot is None:
+                    return self.get_config(subpath)
+                assert array_scope is not None
+                relative = f"/config/{subpath}"[len(array_scope):].lstrip("/")
+                data = snapshot["config"]
+                for part in map(unquote, relative.split("/") if relative else ()):
+                    if isinstance(data, dict):
+                        data = data.get(part)
+                    elif isinstance(data, list) and part.isascii() and part.isdecimal():
+                        index = int(part)
+                        if part != str(index) or index >= len(data):
+                            raise CaddyAPIError(method, api_path, 404, "Invalid array index.")
+                        data = data[index]
+                    else:
+                        raise CaddyAPIError(method, api_path, 404, "Path does not exist.")
+                return {"config": data, "etag": snapshot["etag"]}
+
             parent, _, key = clean.rpartition("/")
             key = unquote(key)
             append_many = method == "POST" and key == "..."
-            container = self.get_config(parent) if clean and method in {"PUT", "POST", "DELETE"} and not append_many else None
+            container = read(parent) if clean and method in {"PUT", "POST", "DELETE"} and not append_many else None
             contents = container["config"] if container else None
             if isinstance(contents, list) and method == "POST":
                 current = container
@@ -180,7 +207,7 @@ class CaddyAdminClient:
                 after = contents[:index] + ([value, *contents[index:]] if method == "PUT" else contents[index + 1:])
             else:
                 try:
-                    current = self.get_config(parent if append_many else clean)
+                    current = read(parent if append_many else clean)
                 except CaddyAPIError as exc:
                     if exc.status_code != 404:
                         raise
@@ -191,7 +218,7 @@ class CaddyAdminClient:
                     current = {"config": None, "etag": None}
                 before = current["config"]
                 if clean and method == "PATCH" and before is None:
-                    contents = self.get_config(parent)["config"]
+                    contents = read(parent)["config"]
                     if isinstance(contents, dict) and key not in contents:
                         raise CaddyAPIError(method, api_path, 404, "Path does not exist; use POST/PUT.")
                 if isinstance(contents, dict) and method == "POST" and before is None:
@@ -211,7 +238,7 @@ class CaddyAdminClient:
                     after = [*before, value]
             result = {
                 "dry_run": True, "method": method, "path": api_path, "value": value,
-                "before": before, "after": after, "etag": current["etag"], "warnings": warnings,
+                "before": before, "after": after, "etag": (snapshot or current)["etag"], "warnings": warnings,
             }
             bounded_json(result, limit=MAX_PREVIEW_BYTES)
             return result
@@ -229,6 +256,10 @@ class CaddyAdminClient:
                 key == "..." or (key.isascii() and key.isdecimal())
             ):
                 raise ValueError("Array mutations require the parent or an ancestor ETag.")
+            if array_scope is not None:
+                required = unquote(array_scope).rstrip("/")
+                if scope != required and not required.startswith(f"{scope}/"):
+                    raise ValueError("Indexed mutations require the outermost array ETag or an ancestor ETag.")
         if method == "DELETE":
             return self._request(method, api_path, headers=headers)
         headers["Content-Type"] = "application/json"
@@ -251,38 +282,49 @@ class CaddyAdminClient:
     def reverse_proxy_upstreams(self) -> list[dict[str, Any]]:
         config = self.get_config()["config"]
         results: list[dict[str, Any]] = []
+        remaining = MAX_PREVIEW_BYTES - 2
         servers = {}
         if isinstance(config, dict):
             servers = ((config.get("apps") or {}).get("http") or {}).get("servers") or {}
         for server_name, server in servers.items():
             for route_idx, route in enumerate((server.get("routes") or [])):
                 for handler, hosts in _walk_handlers(route):
-                    if handler.get("handler") == "reverse_proxy":
-                        results.append(
-                            {
-                                "server": server_name,
-                                "route_index": route_idx,
-                                "hosts": hosts,
-                                "upstreams": handler.get("upstreams", []),
-                            }
-                        )
+                    entry = {
+                        "server": server_name, "route_index": route_idx,
+                        "hosts": hosts, "upstreams": handler.get("upstreams", []),
+                    }
+                    remaining -= 2 if results else 0
+                    try:
+                        if remaining <= 0:
+                            raise ValueError("Inventory budget exhausted")
+                        remaining -= len(bounded_json(entry, limit=remaining).encode("utf-8"))
+                    except ValueError as exc:
+                        raise CaddyAPIError("GET", "/config/", 200, "Proxy inventory exceeded its output limits.") from exc
+                    results.append(entry)
         return results
 
 
 def _walk_handlers(
-    node: dict[str, Any], hosts: tuple[str, ...] = (),
-) -> list[tuple[dict[str, Any], list[str]]]:
-    hosts = (*hosts, *(host for matcher in node.get("match") or [] for host in matcher.get("host") or []))
-    found: list[tuple[dict[str, Any], list[str]]] = []
+    node: dict[str, Any], hosts: dict[str, None] | None = None,
+) -> Iterator[tuple[dict[str, Any], list[str]]]:
+    if hosts is None:
+        hosts = {}
+    added = dict.fromkeys(
+        host for matcher in node.get("match") or [] for host in matcher.get("host") or [] if host not in hosts
+    )
+    hosts.update(added)
     for handler in node.get("handle") or []:
-        found.append((handler, list(dict.fromkeys(hosts))))
+        if handler.get("handler") == "reverse_proxy":
+            yield handler, list(hosts)
         for route in handler.get("routes") or []:
-            found.extend(_walk_handlers(route, hosts))
+            yield from _walk_handlers(route, hosts)
         for response in handler.get("handle_response") or []:
-            found.extend(_walk_handlers(response, hosts))
+            for route in response.get("routes") or []:
+                yield from _walk_handlers(route, hosts)
     for route in node.get("routes") or []:
-        found.extend(_walk_handlers(route, hosts))
-    return found
+        yield from _walk_handlers(route, hosts)
+    for host in added:
+        del hosts[host]
 
 
 def _config_diff(before: dict, after: dict) -> dict[str, Any]:

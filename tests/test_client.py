@@ -125,6 +125,25 @@ def test_preview_array_insert_and_delete():
     assert inserted["etag"] == deleted["etag"] == tag
 
 
+@respx.mock
+def test_indexed_patch_preview_uses_one_outer_array_snapshot():
+    url = "http://caddy.test/config/routes"
+    tag = '"/config/routes revision"'
+    node = {"handle": [{"upstreams": [{"dial": "app:3000"}]}]}
+    respx.get(url).respond(json=[node], headers={"ETag": tag})
+    apply = respx.patch(f"{url}/%30/handle/0/upstreams/0/dial").respond(200)
+    client = CaddyAdminClient("http://caddy.test")
+    path = "routes/%30/handle/0/upstreams/0/dial"
+    preview = client.patch_config(path, "app:4000")
+    assert [call.request.method for call in respx.calls] == ["GET"]
+    assert (preview["before"], preview["after"], preview["etag"]) == ("app:3000", "app:4000", tag)
+    with pytest.raises(ValueError, match="outermost array ETag"):
+        client.patch_config(path, "app:4000", dry_run=False, if_match='"/config/routes/0/handle inner"')
+    assert not apply.called
+    client.patch_config(path, "app:4000", dry_run=False, if_match=tag)
+    assert apply.calls.last.request.headers["If-Match"] == tag
+
+
 def test_ignores_environment_proxies(monkeypatch):
     monkeypatch.setenv("HTTP_PROXY", "http://proxy.test")
     with pytest.MonkeyPatch.context() as patch:
@@ -144,11 +163,28 @@ def test_inventory_includes_nested_response_route_hosts():
     from caddy_mcp.client import _walk_handlers
 
     proxy = {"handler": "reverse_proxy", "routes": None}
-    response = {"routes": [{"match": [{"host": ["inner.test"]}], "handle": [proxy]}]}
+    response = {"match": {"status_code": [2]}, "routes": [
+        {"match": [{"host": ["inner.test", "outer.test"]}], "handle": [proxy]},
+    ]}
     route = {"match": [{"host": ["outer.test"]}], "handle": [
         {"handler": "reverse_proxy", "handle_response": [response]},
     ]}
-    assert _walk_handlers(route)[-1] == (proxy, ["outer.test", "inner.test"])
+    assert list(_walk_handlers(route))[-1] == (proxy, ["outer.test", "inner.test"])
+
+
+@respx.mock
+def test_inventory_bounds_inherited_host_output(monkeypatch):
+    monkeypatch.setattr("caddy_mcp.client.MAX_PREVIEW_BYTES", 512)
+    proxy = {"handler": "reverse_proxy", "upstreams": [{"dial": "localhost:9000"}]}
+    route = {"match": [{"host": ["é" * 60] * 20}], "handle": [proxy]}
+    config = {"apps": {"http": {"servers": {"demo": {"routes": [route]}}}}}
+    root = respx.get("http://caddy.test/config/").respond(json=config)
+    client = CaddyAdminClient("http://caddy.test")
+    assert client.reverse_proxy_upstreams()[0]["hosts"] == ["é" * 60]
+    route["handle"] *= 4
+    root.respond(json=config)
+    with pytest.raises(CaddyAPIError, match="inventory exceeded"):
+        client.reverse_proxy_upstreams()
 
 
 @respx.mock

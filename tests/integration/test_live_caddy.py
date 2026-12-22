@@ -139,6 +139,38 @@ def test_proxy_health_and_route_edits(live_caddy):
     assert live_caddy.get_config(path)["config"] == [route, {"handle": []}]
 
 
+def test_nested_patch_rejects_concurrent_route_reorder(live_caddy):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    upstream = "127.0.0.1:39081"
+    routes = [
+        {"match": [{"host": [host]}], "handle": [
+            {"handler": "reverse_proxy", "upstreams": [{"dial": upstream}]},
+        ]}
+        for host in ("a.example.test", "b.example.test")
+    ]
+    config = live_caddy.get_config()["config"]
+    config["apps"] = {"http": {"servers": {"demo": {
+        "listen": [f"127.0.0.1:{port}"], "routes": routes,
+    }}}}
+    live_caddy.load_config(config, dry_run=False)
+    array_path = "apps/http/servers/demo/routes"
+    leaf_path = f"{array_path}/0/handle/0/upstreams/0/dial"
+    leaf_tag = live_caddy.get_config(leaf_path)["etag"]
+    preview = live_caddy.patch_config(leaf_path, "127.0.0.1:39082")
+    assert preview["before"] == upstream
+    assert preview["etag"] == live_caddy.get_config(array_path)["etag"]
+
+    live_caddy.patch_config(array_path, routes[::-1], dry_run=False, if_match=preview["etag"])
+    assert live_caddy.get_config(leaf_path)["etag"] == leaf_tag
+    with pytest.raises(ValueError, match="outermost array ETag"):
+        live_caddy.patch_config(leaf_path, preview["after"], dry_run=False, if_match=leaf_tag)
+    with pytest.raises(CaddyAPIError, match="412.*Config changed"):
+        live_caddy.patch_config(leaf_path, preview["after"], dry_run=False, if_match=preview["etag"])
+    assert live_caddy.get_config(array_path)["config"] == routes[::-1]
+
+
 def test_invalid_caddyfile_and_isolated_environment(monkeypatch):
     assert validate_caddyfile(":8080 {\n not_a_directive\n}")["valid"] is False
     monkeypatch.setenv("CADDY_TEST_SENTINEL", "test-only")

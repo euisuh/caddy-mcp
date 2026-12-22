@@ -158,12 +158,16 @@ If Caddy is already on a private Docker network, connect the sidecar to that net
 ## Safety model
 
 - Mutation tools default to previews. Keep `CADDY_READ_ONLY=1` for inspection-only deployments.
-- Applies require an ETag by default. Pass a root ETag to `load_config` or an ETag from the affected config scope to `patch_config`. Indexed inserts, appends, and deletes need an ETag for the array or an ancestor. Use the ETag returned by the preview. A stale ETag causes HTTP 412. Read again before retrying. Guarded full replacements use Caddy's `/config/` endpoint. [Caddy API concurrency documentation](https://caddyserver.com/docs/api#concurrent-config-changes)
-- Candidate JSON and Caddyfile text are limited to 1 MiB, including the combined fleet input. JSON nesting is capped at 64 levels and serialized previews at 4 MiB.
+- Applies require an ETag by default. Pass a root ETag to `load_config` and use the preview ETag for `patch_config`. For paths with numeric segments, the preview uses a single snapshot of the scope before the first numeric segment. This protects indexed writes against reordering in the outermost array and also covers numeric object keys conservatively. That scope or an ancestor is required for guarded applies. A stale ETag causes HTTP 412. Read again before retrying. Guarded full replacements use Caddy's `/config/` endpoint. [Caddy API concurrency documentation](https://caddyserver.com/docs/api#concurrent-config-changes)
+- Candidate JSON and Caddyfile text are limited to 1 MiB, including the combined fleet input. JSON nesting is capped at 64 levels. Serialized previews and proxy inventories are capped at 4 MiB.
 - Previews warn when a change could disrupt the admin API. Pass `allow_admin_change=True` to apply an admin change or edit the config root with `patch_config`. Use `load_config` to replace the root while preserving the admin settings.
 - Leave local validation disabled for untrusted input. The subprocess has a scrubbed environment, a temporary home and working directory, a 15-second timeout, and caps on input, output and concurrent checks. Caddy can still read files accessible to its OS user and provision modules during validation.
 - Admin requests ignore environment proxy settings and reject redirects. Responses must be uncompressed and are capped at 16 MiB. Error responses expose at most 500 characters from Caddy's JSON `error` field. Treat config, validation output, and errors as sensitive.
 - HTTP/SSE requests require an allowed Host and, when sent, an allowed Origin. The default authorities are `localhost`, `127.0.0.1`, and `[::1]` at the configured port. Bearer auth applies to MCP endpoints when configured. `/healthz` requires an allowed Host and accepts requests without a token.
+
+## Offline policy checks
+
+`caddy-policy-scan caddy.json > caddy.sarif` checks a local Caddy JSON file for wildcard admin listeners and disabled upstream TLS certificate verification. See the [policy scanner guide](docs/policy-scan.md) for GitHub code scanning and CI exit codes.
 
 ## Development
 
