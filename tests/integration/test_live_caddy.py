@@ -153,6 +153,8 @@ def test_nested_patch_rejects_concurrent_route_reorder(live_caddy):
     config = live_caddy.get_config()["config"]
     config["apps"] = {"http": {"servers": {"demo": {
         "listen": [f"127.0.0.1:{port}"], "routes": routes,
+        # Host matchers otherwise trigger an automatic redirect listener on port 80.
+        "automatic_https": {"disable": True},
     }}}}
     live_caddy.load_config(config, dry_run=False)
     array_path = "apps/http/servers/demo/routes"
