@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "caddy-mcp-server"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for safely inspecting and operating Caddy"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -40,3 +40,6 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F"]
 ignore = ["E501"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"

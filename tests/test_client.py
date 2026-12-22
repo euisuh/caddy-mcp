@@ -36,7 +36,7 @@ def test_load_config_dry_run_does_not_mutate_api():
 def test_load_config_posts_json_when_not_dry_run():
     route = respx.post("http://caddy.test/load").mock(return_value=httpx.Response(200, json={"ok": True}))
     client = CaddyAdminClient("http://caddy.test")
-    assert client.load_config({"apps": {}}, dry_run=False) == {"ok": True}
+    assert client.load_config({"apps": {}}, dry_run=False, allow_admin_change=True) == {"ok": True}
     assert route.called
 
 
@@ -74,7 +74,7 @@ def test_caddy_error_text_is_bounded():
     message = "unknown module: http.handlers.nope " + "x" * 500 + "tail"
     respx.post("http://caddy.test/load").mock(return_value=httpx.Response(400, json={"error": message}))
     with pytest.raises(CaddyAPIError, match="unknown module: http.handlers.nope") as exc:
-        CaddyAdminClient("http://caddy.test").load_config({}, dry_run=False)
+        CaddyAdminClient("http://caddy.test").load_config({}, dry_run=False, allow_admin_change=True)
     assert str(exc.value).endswith(message[:500])
 
 
@@ -85,7 +85,7 @@ def test_mutation_rejects_redirects_and_non_json_responses(status, body):
         return_value=httpx.Response(status, text=body, headers={"Location": "http://other.test/load"})
     )
     with pytest.raises(CaddyAPIError) as exc:
-        CaddyAdminClient("http://caddy.test").load_config({}, dry_run=False)
+        CaddyAdminClient("http://caddy.test").load_config({}, dry_run=False, allow_admin_change=True)
     assert exc.value.status_code == status
     assert len(respx.calls) == 1
 
@@ -149,3 +149,84 @@ def test_inventory_includes_nested_response_route_hosts():
         {"handler": "reverse_proxy", "handle_response": [response]},
     ]}
     assert _walk_handlers(route)[-1] == (proxy, ["outer.test", "inner.test"])
+
+
+@respx.mock
+def test_dict_preview_conflict_and_missing_delete():
+    respx.get("http://caddy.test/config/logging").respond(json={"existing": None})
+    respx.get("http://caddy.test/config/logging/existing").respond(content=b"null")
+    respx.get("http://caddy.test/config/logging/missing").respond(content=b"null")
+    client = CaddyAdminClient("http://caddy.test")
+    with pytest.raises(CaddyAPIError, match="409"):
+        client.patch_config("logging/existing", {}, method="PUT")
+    with pytest.raises(CaddyAPIError, match="404"):
+        client.patch_config("logging/missing", None, method="DELETE")
+
+
+@pytest.mark.parametrize("path", ["admin/listen", "config/ADMIN", "%61dmin/origins", ""])
+@respx.mock
+def test_patch_admin_guard(path):
+    with pytest.raises(ValueError, match="allow_admin_change"):
+        CaddyAdminClient("http://caddy.test").patch_config(path, None, dry_run=False, method="DELETE")
+    assert not respx.calls
+
+
+@respx.mock
+def test_admin_change_requires_explicit_override():
+    base = "http://caddy.test"
+    tag = '"/config/ revision"'
+    respx.get(f"{base}/config/").respond(json={"admin": {"listen": ":20999"}}, headers={"ETag": tag})
+    load = respx.post(f"{base}/config/").respond(200)
+    patch = respx.patch(f"{base}/config/admin/listen").respond(200)
+    client = CaddyAdminClient(base)
+    config = {"admin": {"listen": ":2019"}}
+    assert client.load_config(config)["warnings"]
+    with pytest.raises(ValueError, match="allow_admin_change"):
+        client.load_config(config, dry_run=False, if_match=tag)
+    assert not load.called
+    client.load_config(config, dry_run=False, if_match=tag, allow_admin_change=True)
+    client.patch_config("admin/listen", ":2019", dry_run=False, if_match=tag, allow_admin_change=True)
+    assert load.called and patch.called
+
+
+@respx.mock
+def test_response_size_limit(monkeypatch):
+    import gzip
+
+    monkeypatch.setattr("caddy_mcp.client.MAX_RESPONSE_BYTES", 128)
+    url = "http://caddy.test/config/"
+    route = respx.get(url).respond(content=b"x" * 129)
+    client = CaddyAdminClient("http://caddy.test")
+    with pytest.raises(CaddyAPIError, match="size limit"):
+        client.get_config()
+    assert route.calls.last.request.headers["Accept-Encoding"] == "identity"
+
+    route.respond(content=gzip.compress(b"x" * 4096), headers={"Content-Encoding": "gzip"})
+    with pytest.raises(CaddyAPIError, match="compressed response"):
+        client.get_config()
+
+
+@respx.mock
+def test_diff_config_reports_nested_paths_and_cap():
+    before = {"apps": {"routes": [{"foo/bar": 1, "til~de": False}]}}
+    tag = '"/config/ revision"'
+    respx.get("http://caddy.test/config/").respond(json=before, headers={"ETag": tag})
+    client = CaddyAdminClient("http://caddy.test")
+    result = client.diff_config({"apps": {"routes": [{"foo/bar": 2, "new": True}]}})
+    assert result == {
+        "etag": tag, "truncated": False,
+        "patch": [
+            {"op": "replace", "path": "/apps/routes/0/foo~1bar", "value": 2},
+            {"op": "add", "path": "/apps/routes/0/new", "value": True},
+            {"op": "remove", "path": "/apps/routes/0/til~0de"},
+        ],
+    }
+    limited = client.diff_config({str(index): index for index in range(201)})
+    assert len(limited["patch"]) == 200 and limited["truncated"]
+
+
+def test_rejects_unrelated_etag_scope():
+    with pytest.raises(ValueError, match="cover the target"):
+        CaddyAdminClient("http://caddy.test").patch_config(
+            "logging", {}, dry_run=False, if_match='"/config/apps revision"',
+        )

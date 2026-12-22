@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import secrets
 
+from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
 
@@ -36,5 +37,29 @@ class BearerTokenAuthMiddleware:
                     headers={"WWW-Authenticate": "Bearer"},
                 )
                 await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+class AllowedHostsMiddleware:
+    """Check HTTP Host and Origin before handling MCP requests."""
+
+    def __init__(self, app, hosts: set[str]) -> None:
+        self.app = app
+        self.hosts = hosts
+        self.origins = {f"{scheme}://{host}" for scheme in ("http", "https") for host in hosts}
+        for host in hosts:
+            for scheme, port in (("http", ":80"), ("https", ":443")):
+                if host.endswith(port):
+                    self.origins.add(f"{scheme}://{host.removesuffix(port)}")
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http":
+            headers = Headers(scope=scope)
+            hosts = headers.getlist("host")
+            origins = headers.getlist("origin")
+            if (len(hosts) != 1 or hosts[0].lower() not in self.hosts
+                    or len(origins) > 1 or (origins and origins[0].lower() not in self.origins)):
+                await JSONResponse({"error": "Invalid Host or Origin"}, status_code=403)(scope, receive, send)
                 return
         await self.app(scope, receive, send)

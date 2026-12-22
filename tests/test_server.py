@@ -12,6 +12,7 @@ from caddy_mcp.server import build_server
 BASE = "http://caddy.test"
 ALL_TOOLS = {
     "get_config",
+    "diff_config",
     "doctor",
     "list_reverse_proxy_upstreams",
     "get_upstream_health",
@@ -61,7 +62,11 @@ async def call(name, args=None):
 @pytest.mark.asyncio
 async def test_tool_registry():
     async with Client(build_server()) as client:
-        assert {t.name for t in await client.list_tools()} == ALL_TOOLS
+        tools = {tool.name: tool for tool in await client.list_tools()}
+        assert tools.keys() == ALL_TOOLS
+        assert all(tools[name].annotations.readOnlyHint for name in ALL_TOOLS - MUTATING)
+        assert all(tools[name].annotations.destructiveHint for name in MUTATING)
+        assert tools["stop_caddy"].annotations.idempotentHint is False
 
 
 @pytest.mark.asyncio
@@ -132,13 +137,17 @@ async def test_adapt_caddyfile_text_tool_dry_run_and_real():
 @pytest.mark.asyncio
 @respx.mock
 async def test_load_config_tool_dry_run_then_apply():
-    route = respx.post(f"{BASE}/load").mock(return_value=httpx.Response(200))
-    respx.get(f"{BASE}/config/").mock(return_value=httpx.Response(200, json={}))
+    route = respx.post(f"{BASE}/config/").mock(return_value=httpx.Response(200))
+    respx.get(f"{BASE}/config/").mock(return_value=httpx.Response(200, json={}, headers={"ETag": '"/config/ revision"'}))
     with patch("caddy_mcp.client.validate_json_config", return_value={"valid": True}):
         preview = await call("load_config", {"config": {"apps": {}}})
     assert preview["validation"]["valid"] is True
     assert preview["dry_run"] is True and not route.called
-    assert await call("load_config", {"config": {"apps": {}}, "dry_run": False}) == {"ok": True}
+    with pytest.raises(ToolError, match="requires if_match"):
+        await call("load_config", {"config": {"apps": {}}, "dry_run": False})
+    assert not route.called
+    assert await call("load_config", {"config": {"apps": {}}, "dry_run": False, "if_match": preview["etag"]}) == {"ok": True}
+    assert route.calls.last.request.headers["If-Match"] == preview["etag"]
     assert json.loads(route.calls.last.request.content) == {"apps": {}}
 
 
@@ -147,12 +156,19 @@ async def test_load_config_tool_dry_run_then_apply():
 async def test_patch_config_tool_dry_run_then_apply():
     route = respx.patch(f"{BASE}/config/apps/http/servers/srv0/listen").mock(return_value=httpx.Response(200))
     args = {"path": "/config/apps/http/servers/srv0/listen", "value": [":8443"]}
-    respx.get(f"{BASE}/config/apps/http/servers/srv0/listen").mock(return_value=httpx.Response(200, json=[":443"]))
+    tag = '"/config/apps/http/servers/srv0/listen revision"'
+    respx.get(f"{BASE}/config/apps/http/servers/srv0/listen").mock(
+        return_value=httpx.Response(200, json=[":443"], headers={"ETag": tag}),
+    )
     preview = await call("patch_config", args)
     assert preview["before"] == [":443"] and preview["after"] == [":8443"]
     assert preview["dry_run"] is True and preview["path"] == "/config/apps/http/servers/srv0/listen"
     assert not route.called
-    await call("patch_config", {**args, "dry_run": False})
+    with pytest.raises(ToolError, match="requires if_match"):
+        await call("patch_config", {**args, "dry_run": False})
+    assert not route.called
+    await call("patch_config", {**args, "dry_run": False, "if_match": preview["etag"]})
+    assert route.calls.last.request.headers["If-Match"] == tag
     assert json.loads(route.calls.last.request.content) == [":8443"]
 
 
@@ -227,6 +243,59 @@ async def test_streamable_http_checks_bearer_token(monkeypatch):
 
     monkeypatch.setenv("MCP_BEARER_TOKEN", "test-token")
     app = build_server().http_app(transport="http", middleware=get_sse_middleware())
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8000") as client:
         assert (await client.get("/healthz")).status_code == 200
         assert (await client.post("/mcp", json={})).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_http_rejects_untrusted_host_or_origin(monkeypatch):
+    from caddy_mcp.server import get_sse_middleware
+
+    monkeypatch.delenv("MCP_BEARER_TOKEN", raising=False)
+    monkeypatch.delenv("MCP_ALLOWED_HOSTS", raising=False)
+    app = build_server().http_app(transport="http", middleware=get_sse_middleware())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8000") as client:
+        for headers in (
+            {"Host": "evil.example", "Origin": "http://evil.example"},
+            {"Origin": "http://evil.example"},
+            {"Host": "evil.example"},
+            {"Origin": "http://localhost:8000/mcp"},
+        ):
+            assert (await client.post("/mcp", headers=headers, json={})).status_code == 403
+
+
+def test_read_only_accepts_on_and_rejects_typos(monkeypatch):
+    monkeypatch.setenv("CADDY_READ_ONLY", "invalid")
+    with pytest.raises(ValueError, match="CADDY_READ_ONLY"):
+        build_server()
+
+
+@pytest.mark.asyncio
+async def test_read_only_on_hides_mutations(monkeypatch):
+    monkeypatch.setenv("CADDY_READ_ONLY", "on")
+    async with Client(build_server()) as client:
+        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_etag_requirement_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("CADDY_REQUIRE_ETAG", "off")
+    route = respx.patch(f"{BASE}/config/logging").respond(200)
+    await call("patch_config", {"path": "logging", "value": {}, "dry_run": False})
+    assert "If-Match" not in route.calls.last.request.headers
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_diff_caddyfile_requires_opt_in_and_adapts(monkeypatch):
+    monkeypatch.delenv("CADDY_ENABLE_LOCAL_VALIDATION")
+    args = {"caddyfile_text": "trusted text"}
+    with pytest.raises(ToolError, match="CADDY_ENABLE_LOCAL_VALIDATION"):
+        await call("diff_config", args)
+    monkeypatch.setenv("CADDY_ENABLE_LOCAL_VALIDATION", "1")
+    respx.get(f"{BASE}/config/").respond(json={})
+    with patch("caddy_mcp.server.adapt_caddyfile", return_value={"ok": True, "config": {"apps": {}}}):
+        result = await call("diff_config", args)
+    assert result["patch"] == [{"op": "add", "path": "/apps", "value": {}}]

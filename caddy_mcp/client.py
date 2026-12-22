@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from itertools import islice
+from typing import Any, Iterator, Literal
+from urllib.parse import unquote
 
 import httpx
 
@@ -9,6 +11,8 @@ from caddy_mcp.caddyfile import local_validation_enabled, validate_json_config
 from caddy_mcp.validation import normalize_admin_url, normalize_config_path, validate_json_object
 
 ConfigMethod = Literal["PATCH", "PUT", "POST", "DELETE"]
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+ADMIN_CHANGE_WARNING = "This change can disconnect the Caddy admin API. Applying it requires allow_admin_change=True."
 
 
 class CaddyAPIError(RuntimeError):
@@ -25,7 +29,9 @@ class CaddyAPIError(RuntimeError):
 class CaddyAdminClient:
     def __init__(self, admin_url: str | None = None, timeout: float = 10.0) -> None:
         self.admin_url = normalize_admin_url(admin_url)
-        self._http = httpx.Client(base_url=self.admin_url, timeout=timeout, trust_env=False)
+        self._http = httpx.Client(
+            base_url=self.admin_url, timeout=timeout, trust_env=False, headers={"Accept-Encoding": "identity"},
+        )
 
     def close(self) -> None:
         self._http.close()
@@ -34,7 +40,15 @@ class CaddyAdminClient:
         self, method: str, path: str, *, with_etag: bool = False, allow_text: bool = False, **kwargs: Any
     ) -> Any:
         try:
-            response = self._http.request(method, path, **kwargs)
+            with self._http.stream(method, path, **kwargs) as response:
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise CaddyAPIError(method, path, response.status_code, "Unexpected compressed response.")
+                content = bytearray()
+                for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                    if len(content) + len(chunk) > MAX_RESPONSE_BYTES:
+                        raise CaddyAPIError(method, path, response.status_code, "Response exceeded the admin API size limit.")
+                    content.extend(chunk)
+                response = httpx.Response(response.status_code, headers=response.headers, content=bytes(content))
         except httpx.HTTPError:
             raise CaddyAPIError(method, path, 0) from None
         if not response.is_success:
@@ -65,25 +79,50 @@ class CaddyAdminClient:
         clean = normalize_config_path(path)
         return self._request("GET", f"/config/{clean}", with_etag=True)
 
-    def load_config(self, config: dict, dry_run: bool = True, if_match: str | None = None) -> Any:
+    def _root_config(self) -> tuple[dict, str | None]:
+        current = self.get_config()
+        before = current["config"]
+        if before is None:
+            before = {}
+        if not isinstance(before, dict):
+            raise CaddyAPIError("GET", "/config/", 200, "Expected a config object or null.")
+        return before, current["etag"]
+
+    def diff_config(self, config: dict) -> dict[str, Any]:
+        """Compare a candidate JSON config to the active config without applying it."""
+        before, etag = self._root_config()
+        operations = list(islice(_diff(before, validate_json_object(config, "config")), 201))
+        return {"etag": etag, "patch": operations[:200], "truncated": len(operations) > 200}
+
+    def load_config(
+        self, config: dict, dry_run: bool = True, if_match: str | None = None, allow_admin_change: bool = False,
+    ) -> Any:
         config = validate_json_object(config, "config")
         if if_match is not None and not if_match.startswith('"/config/ '):
             raise ValueError("load_config requires the root ETag from get_config")
         path = "/config/" if if_match else "/load"
+        if dry_run or not allow_admin_change:
+            before, etag = self._root_config()
+            admin_before = {key: value for key, value in before.items() if key.casefold() == "admin"}
+            admin_after = {key: value for key, value in config.items() if key.casefold() == "admin"}
+            admin_changed = json.dumps(admin_before, sort_keys=True) != json.dumps(admin_after, sort_keys=True)
+            warnings = [ADMIN_CHANGE_WARNING] if admin_changed else []
+            if not dry_run:
+                if if_match is not None and if_match != etag:
+                    raise CaddyAPIError("POST", "/config/", 412, "Config changed since read. Fetch it again before retrying.")
+                if warnings:
+                    raise ValueError(ADMIN_CHANGE_WARNING)
+                if not etag:
+                    raise ValueError("Caddy must supply a root ETag to verify that the admin config is preserved.")
+                path, if_match = "/config/", etag
         if dry_run:
-            current = self.get_config()
-            before = current["config"]
-            if before is None:
-                before = {}
-            if not isinstance(before, dict):
-                raise CaddyAPIError("GET", "/config/", 200, "Expected a config object or null.")
             validation = (
                 validate_json_config(json.dumps(config)) if local_validation_enabled()
                 else {"valid": None, "stderr": "Enable CADDY_ENABLE_LOCAL_VALIDATION for trusted inputs."}
             )
             return {
                 "dry_run": True, "method": "POST", "path": path, "config": config,
-                "etag": current["etag"], "validation": validation,
+                "etag": etag, "validation": validation, "warnings": warnings,
                 "changes": {
                     "added": sorted(config.keys() - before.keys()),
                     "removed": sorted(before.keys() - config.keys()),
@@ -95,18 +134,27 @@ class CaddyAdminClient:
 
     def patch_config(
         self, path: str, value: Any, dry_run: bool = True,
-        if_match: str | None = None, method: ConfigMethod = "PATCH",
+        if_match: str | None = None, method: ConfigMethod = "PATCH", allow_admin_change: bool = False,
     ) -> Any:
         if method not in {"PATCH", "PUT", "POST", "DELETE"}:
             raise ValueError("Unsupported config mutation method")
         clean = normalize_config_path(path)
         api_path = f"/config/{clean}"
+        root_key = unquote(clean.partition("/")[0]).casefold()
+        warnings = [ADMIN_CHANGE_WARNING] if root_key in {"", "admin", "..."} else []
+        if warnings and not dry_run and not allow_admin_change:
+            raise ValueError(ADMIN_CHANGE_WARNING)
         if dry_run:
             parent, _, key = clean.rpartition("/")
+            key = unquote(key)
             append_many = method == "POST" and key == "..."
-            container = self.get_config(parent) if clean and method in {"PUT", "DELETE"} else None
+            container = self.get_config(parent) if clean and method in {"PUT", "POST", "DELETE"} and not append_many else None
             contents = container["config"] if container else None
-            if isinstance(contents, list):
+            if isinstance(contents, list) and method == "POST":
+                current = container
+                before = contents
+                after = [*contents, value]
+            elif isinstance(contents, list):
                 index = int(key) if key.isascii() and key.isdecimal() else -1
                 limit = len(contents) if method == "PUT" else len(contents) - 1
                 if not 0 <= index <= limit or key != str(index):
@@ -130,6 +178,8 @@ class CaddyAdminClient:
                     contents = self.get_config(parent)["config"]
                     if isinstance(contents, dict) and key not in contents:
                         raise CaddyAPIError(method, api_path, 404, "Path does not exist; use POST/PUT.")
+                if isinstance(contents, dict) and method == "POST" and before is None:
+                    current = container
                 if isinstance(contents, dict) and method == "PUT":
                     if key in contents:
                         raise CaddyAPIError(method, api_path, 409, "Path already exists; use PATCH to replace it.")
@@ -145,9 +195,16 @@ class CaddyAdminClient:
                     after = [*before, value]
             return {
                 "dry_run": True, "method": method, "path": api_path, "value": value,
-                "before": before, "after": after, "etag": current["etag"],
+                "before": before, "after": after, "etag": current["etag"], "warnings": warnings,
             }
         headers = {"If-Match": if_match} if if_match else {}
+        if if_match:
+            scope = if_match.removeprefix('"').partition(" ")[0].rstrip("/")
+            target = unquote(api_path).rstrip("/")
+            if not scope.startswith("/config") or (
+                scope != target and not target.startswith(f"{scope}/")
+            ):
+                raise ValueError("if_match must cover the target config path.")
         if method == "DELETE":
             return self._request(method, api_path, headers=headers)
         headers["Content-Type"] = "application/json"
@@ -202,3 +259,20 @@ def _walk_handlers(
     for route in node.get("routes") or []:
         found.extend(_walk_handlers(route, hosts))
     return found
+
+
+def _diff(before: Any, after: Any, path: str = "") -> Iterator[dict[str, Any]]:
+    if isinstance(before, dict) and isinstance(after, dict):
+        for key in sorted(before.keys() | after.keys()):
+            pointer = path + "/" + key.replace("~", "~0").replace("/", "~1")
+            if key not in after:
+                yield {"op": "remove", "path": pointer}
+            elif key not in before:
+                yield {"op": "add", "path": pointer, "value": after[key]}
+            else:
+                yield from _diff(before[key], after[key], pointer)
+    elif isinstance(before, list) and isinstance(after, list) and len(before) == len(after):
+        for index, (old, new) in enumerate(zip(before, after)):
+            yield from _diff(old, new, f"{path}/{index}")
+    elif type(before) is not type(after) or before != after:
+        yield {"op": "replace", "path": path, "value": after}

@@ -9,6 +9,7 @@ services:
       MCP_TRANSPORT: http
       MCP_HOST: 0.0.0.0
       MCP_PORT: 8000
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
       MCP_BEARER_TOKEN: ${MCP_BEARER_TOKEN:?Export MCP_BEARER_TOKEN before starting Compose}
     extra_hosts:
       - "host.docker.internal:host-gateway"

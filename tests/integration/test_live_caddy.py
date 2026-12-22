@@ -122,6 +122,12 @@ def test_proxy_health_and_route_edits(live_caddy):
     live_caddy.patch_config(f"{path}/1", None, method="DELETE", dry_run=False)
     assert live_caddy.get_config(path)["config"] == [route]
 
+    indexed = live_caddy.patch_config(f"{path}/0", new_route, method="POST")
+    assert indexed["after"] == [route, new_route]
+    assert indexed["etag"] == live_caddy.get_config(path)["etag"]
+    live_caddy.patch_config(f"{path}/0", new_route, method="POST", dry_run=False, if_match=indexed["etag"])
+    assert live_caddy.get_config(path)["config"] == indexed["after"]
+
 
 def test_invalid_caddyfile_and_isolated_environment(monkeypatch):
     assert validate_caddyfile(":8080 {\n not_a_directive\n}")["valid"] is False
@@ -129,3 +135,60 @@ def test_invalid_caddyfile_and_isolated_environment(monkeypatch):
     result = adapt_caddyfile(':8080 {\n respond "start-{$CADDY_TEST_SENTINEL}-end"\n}')
     assert result["ok"], result
     assert "start--end" in json.dumps(result["config"])
+
+
+def test_admin_lockout_guard(live_caddy):
+    current = live_caddy.get_config()
+    candidate = {"apps": {"nonexistent_module": {}}}
+    assert live_caddy.load_config(candidate)["warnings"]
+    with pytest.raises(ValueError, match="allow_admin_change"):
+        live_caddy.load_config(candidate, dry_run=False, if_match=current["etag"])
+    assert live_caddy.patch_config("admin/listen", None, method="DELETE")["warnings"]
+    with pytest.raises(ValueError, match="allow_admin_change"):
+        live_caddy.patch_config("admin/listen", None, method="DELETE", dry_run=False)
+    assert live_caddy.get_config() == current
+
+
+def test_dict_creation_and_null_patch(live_caddy):
+    path = "logging"
+    put = live_caddy.patch_config(path, None, method="PUT")
+    live_caddy.patch_config(path, None, method="PUT", dry_run=False, if_match=put["etag"])
+    patch = live_caddy.patch_config(path, {})
+    assert patch["before"] is None and patch["etag"]
+    live_caddy.patch_config(path, {}, dry_run=False, if_match=patch["etag"])
+    post = live_caddy.patch_config("logging/logs", {}, method="POST")
+    live_caddy.patch_config("logging/logs", {}, method="POST", dry_run=False, if_match=post["etag"])
+    assert live_caddy.get_config(path)["config"] == {"logs": {}}
+
+
+@pytest.mark.asyncio
+async def test_guarded_mcp_session(live_caddy, monkeypatch):
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+
+    from caddy_mcp.server import build_server
+
+    monkeypatch.setenv("CADDY_ADMIN_URL", live_caddy.admin_url)
+    monkeypatch.setenv("CADDY_READ_ONLY", "0")
+    monkeypatch.setenv("CADDY_REQUIRE_ETAG", "1")
+    current = live_caddy.get_config()
+    config = {**current["config"], "logging": {"logs": {"default": {"level": "ERROR"}}}}
+    live_caddy.load_config(config, dry_run=False, if_match=current["etag"])
+    args = {"path": "logging/logs/default/level", "value": "WARN"}
+    async with Client(build_server()) as mcp:
+        doctor = (await mcp.call_tool("doctor", {})).data
+        assert doctor["ok"]
+        print("doctor → Caddy reachable")
+
+        preview = (await mcp.call_tool("patch_config", args)).data
+        assert preview["before"] == "ERROR" and preview["after"] == "WARN"
+        print(f"patch_config preview → log level {preview['before']} to {preview['after']}")
+
+        apply = {**args, "dry_run": False, "if_match": preview["etag"]}
+        result = (await mcp.call_tool("patch_config", apply)).data
+        assert result["ok"]
+        print("patch_config apply → log level updated")
+
+        with pytest.raises(ToolError, match="412.*Config changed since read"):
+            await mcp.call_tool("patch_config", apply)
+        print("patch_config replay → 412 stale ETag")

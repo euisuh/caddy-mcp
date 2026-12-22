@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.euisuh/caddy-mcp",
+  "description": "Inspect and operate a local Caddy admin API, with Caddyfile validation and dry-run previews.",
+  "repository": {"url": "https://github.com/euisuh/caddy-mcp", "source": "github"},
+  "version": "0.2.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "caddy-mcp-server",
+      "version": "0.2.0",
+      "runtimeHint": "uvx",
+      "transport": {"type": "stdio"},
+      "environmentVariables": [
+        {"name": "CADDY_ADMIN_URL", "description": "Base URL of the Caddy admin API", "isRequired": true, "default": "http://127.0.0.1:2019"},
+        {"name": "CADDY_READ_ONLY", "description": "Set to 1 to register only read-only tools"},
+        {"name": "MCP_TRANSPORT", "description": "Must be stdio when launched by an MCP client", "default": "stdio"}
+      ]
+    }
+  ]
+}
