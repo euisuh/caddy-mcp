@@ -1,11 +1,16 @@
 services:
   caddy-mcp:
+    image: ${CADDY_MCP_IMAGE:-caddy-mcp:local}
     build: .
     environment:
       CADDY_ADMIN_URL: ${CADDY_ADMIN_URL:-http://host.docker.internal:2019}
-      MCP_TRANSPORT: sse
+      CADDY_READ_ONLY: ${CADDY_READ_ONLY:-1}
+      CADDY_ENABLE_LOCAL_VALIDATION: ${CADDY_ENABLE_LOCAL_VALIDATION:-0}
+      MCP_TRANSPORT: http
       MCP_HOST: 0.0.0.0
       MCP_PORT: 8000
-      MCP_BEARER_TOKEN: ${MCP_BEARER_TOKEN:-}
+      MCP_BEARER_TOKEN: ${MCP_BEARER_TOKEN:?Export MCP_BEARER_TOKEN before starting Compose}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:8000:8000"

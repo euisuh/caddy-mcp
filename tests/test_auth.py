@@ -15,7 +15,7 @@ def build(middleware):
     return app
 
 
-def status(app, path="/sse", headers=None):
+def status(app, path="/sse", headers=None, method="GET"):
     messages = []
 
     async def receive():
@@ -24,7 +24,7 @@ def status(app, path="/sse", headers=None):
     async def send(message):
         messages.append(message)
 
-    anyio.run(app, {"type": "http", "method": "GET", "path": path, "headers": headers or []}, receive, send)
+    anyio.run(app, {"type": "http", "method": method, "path": path, "headers": headers or []}, receive, send)
     return next(m["status"] for m in messages if m["type"] == "http.response.start")
 
 
@@ -41,3 +41,10 @@ def test_token_required_except_healthz(monkeypatch):
     assert status(app, headers=[(b"authorization", b"Bearer wrong")]) == 401
     assert status(app, headers=[(b"authorization", b"Bearer s3cret")]) == 200
     assert status(app, "/healthz") == 200
+
+
+def test_messages_post_rejects_malformed_auth(monkeypatch):
+    monkeypatch.setenv("MCP_BEARER_TOKEN", "s3cret")
+    app = build(get_sse_middleware())
+    assert status(app, "/messages/", [(b"authorization", b"Bearer \xff")], method="POST") == 401
+    assert status(app, "/messages/", [(b"authorization", b"Bearer s3cret")], method="POST") == 200
