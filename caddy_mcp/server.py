@@ -14,7 +14,7 @@ from caddy_mcp.caddyfile import adapt_caddyfile, local_validation_enabled, valid
 from caddy_mcp.client import CaddyAdminClient, CaddyAPIError, ConfigMethod, diff_fleet
 from caddy_mcp.http import RequestBodyLimitMiddleware
 from caddy_mcp.policy import policy_findings
-from caddy_mcp.validation import bounded_json, redact
+from caddy_mcp.validation import bounded_json, redact, redact_diagnostics
 
 
 def _boolean_setting(name: str, default: bool = False) -> bool:
@@ -112,7 +112,8 @@ def build_server() -> FastMCP:
         @mcp.tool
         def validate_caddyfile_text(caddyfile: str) -> dict[str, Any]:
             """Provision a trusted Caddyfile locally for validation without loading it."""
-            return validate_caddyfile(caddyfile)
+            result = validate_caddyfile(caddyfile)
+            return result if expose_secrets else redact_diagnostics(result)
 
         @mcp.tool(annotations={"readOnlyHint": True})
         def adapt_caddyfile_text(caddyfile: str, dry_run: bool = False) -> dict[str, Any]:

@@ -140,3 +140,35 @@ def test_caddyfile_scan_rejects_unmatched_import():
     )
     assert result.returncode == 2
     assert result.stdout == "" and "import glob matched no files" in result.stderr
+
+
+@pytest.mark.parametrize(("directives", "locations"), [
+    ("tls internal\n file_server browse", {"CADDY006": 2, "CADDY003": 3}),
+    ("tls internal # local issuer\n file_server {\n  browse\n }", {"CADDY006": 2, "CADDY003": 4}),
+    ("file_server browse\n}\nother.example.net {\n file_server browse", {}),
+])
+def test_caddyfile_sarif_reports_unambiguous_directive_lines(directives, locations):
+    import shutil
+    import subprocess
+
+    if shutil.which("caddy") is None:
+        pytest.skip("Caddy is required for Caddyfile adaptation")
+    result = subprocess.run(
+        [sys.executable, "-m", "caddy_mcp.policy", "--caddyfile-stdin", "Caddyfile"],
+        input=f"example.com {{\n {directives}\n}}\n", text=True, capture_output=True, check=True,
+    )
+    findings = json.loads(result.stdout)["runs"][0]["results"]
+    assert "CADDY003" in {finding["ruleId"] for finding in findings}
+    assert {
+        finding["ruleId"]: region["startLine"]
+        for finding in findings
+        if (region := finding["locations"][0]["physicalLocation"].get("region"))
+    } == locations
+
+
+@pytest.mark.parametrize("port", [[], "443", True, 0, 65536])
+def test_malformed_https_port_does_not_infer_https(port):
+    config = {"apps": {"http": {"https_port": port, "servers": {"srv": {"listen": [f":{port}"]}}}}}
+    assert policy_findings(config) == []
+    config["apps"]["http"]["servers"]["srv"]["tls_connection_policies"] = [{}]
+    assert [finding["rule_id"] for finding in policy_findings(config)] == ["CADDY007"]

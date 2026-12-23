@@ -16,6 +16,7 @@ from caddy_mcp.validation import (
     normalize_admin_url,
     normalize_config_path,
     redact,
+    redact_diagnostics,
     reject_redaction_markers,
     secret_path,
     validate_json_object,
@@ -156,7 +157,8 @@ class CaddyAdminClient:
             )
             result = {
                 "dry_run": True, "method": "POST", "path": path, "config": self._visible(config),
-                "etag": etag, "validation": self._visible(validation), "warnings": warnings,
+                "etag": etag, "validation": validation if self.expose_secrets else redact_diagnostics(validation),
+                "warnings": warnings,
                 "policy_findings": policy_findings(config),
                 "changes": {
                     "added": sorted(config.keys() - before.keys()),

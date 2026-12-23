@@ -2,7 +2,7 @@ import httpx
 import pytest
 import respx
 
-from caddy_mcp.client import CaddyAdminClient, CaddyAPIError
+from caddy_mcp.client import CaddyAdminClient, CaddyAPIError, diff_fleet
 
 
 @respx.mock
@@ -17,6 +17,24 @@ def test_get_config_fetches_subpath():
     respx.get("http://caddy.test/config/apps/http").mock(return_value=httpx.Response(200, json={"servers": {}}))
     client = CaddyAdminClient("http://caddy.test")
     assert client.get_config("/apps/http") == {"config": {"servers": {}}, "etag": None}
+
+
+@respx.mock
+def test_header_subpath_and_fleet_snapshot_use_the_same_marker():
+    url = "http://caddy.test/config/"
+    desired = {"headers": {"aUtHoRiZaTiOn": ["Bearer fixture"]}}
+    respx.get(url).respond(json=desired)
+    respx.get(url + "headers/aUtHoRiZaTiOn").respond(json=["Bearer fixture"])
+    client = CaddyAdminClient("http://caddy.test")
+    snapshot = client.get_config()["config"]
+    marker = snapshot["headers"]["aUtHoRiZaTiOn"]
+    assert marker.startswith("[REDACTED:")
+    assert client.get_config("headers/aUtHoRiZaTiOn")["config"] == marker
+    assert diff_fleet(desired, {"instance": snapshot})["drifted"] == []
+    with pytest.raises(ValueError, match="redaction marker"):
+        client.load_config(snapshot)
+    with pytest.raises(ValueError, match="redaction marker"):
+        client.patch_config("headers/aUtHoRiZaTiOn", marker)
 
 
 @respx.mock
@@ -467,7 +485,6 @@ def test_patch_rejects_excessive_resulting_depth(dry_run):
 
 
 def test_fleet_truncates_and_detects_drift_even_when_reports_are_skipped():
-    from caddy_mcp.client import diff_fleet
     from caddy_mcp.validation import MAX_PREVIEW_BYTES, bounded_json
 
     desired = {"a": "x" * 300_000}

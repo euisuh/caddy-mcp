@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import re
-from hashlib import sha256
+import secrets
+from hmac import digest
 from io import BytesIO
 from urllib.parse import unquote, urlparse
 
@@ -10,16 +11,25 @@ MAX_CONFIG_BYTES = 1024 * 1024
 MAX_PREVIEW_BYTES = 4 * MAX_CONFIG_BYTES
 MAX_JSON_DEPTH = 64
 _SECRET_KEY = re.compile(r"(?:token|secret|password|passphrase|key)$", re.IGNORECASE)
+_SECRET_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token"}
 _PEM = re.compile(r"-----BEGIN [A-Z0-9 ]+-----")
 _MARKER = re.compile(r"\[REDACTED:[0-9a-f]{8}\]")
+_REDACTION_KEY = secrets.token_bytes(32)
+_DIAGNOSTIC_SECRET = re.compile(
+    r'\bBearer\s+[^\s"\\]+|("(?:token|secret|password|key)"\s*:\s*)"(?:[^"\\]|\\.)*"',
+    re.IGNORECASE,
+)
 
 
 def redact(value: object, *, sensitive: bool = False):
     if value is None:
         return None
     if sensitive or (isinstance(value, str) and _PEM.search(value)):
+        if isinstance(value, str) and _MARKER.fullmatch(value):
+            return value
         raw = value if isinstance(value, str) else json.dumps(value, sort_keys=True)
-        return f"[REDACTED:{sha256(raw.encode('utf-8', errors='surrogatepass')).hexdigest()[:8]}]"
+        marker = digest(_REDACTION_KEY, raw.encode("utf-8", errors="surrogatepass"), "sha256")
+        return f"[REDACTED:{marker.hex()[:8]}]"
     if isinstance(value, dict):
         return {key: redact(item, sensitive=secret_path([key])) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -28,7 +38,14 @@ def redact(value: object, *, sensitive: bool = False):
 
 
 def secret_path(parts: list[str]) -> bool:
-    return any(_SECRET_KEY.search(part) for part in parts)
+    return any(part.casefold() in _SECRET_HEADERS or _SECRET_KEY.search(part) for part in parts)
+
+
+def redact_diagnostics(result: dict) -> dict:
+    visible = {key: value for key, value in result.items() if key != "stdout"}
+    if isinstance(stderr := visible.get("stderr"), str):
+        visible["stderr"] = redact(_DIAGNOSTIC_SECRET.sub(lambda match: (match[1] or "") + "[REDACTED]", stderr))
+    return visible
 
 
 def reject_redaction_markers(payload: str) -> None:

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import sys
 from ipaddress import ip_address, ip_network
 from pathlib import Path
@@ -132,13 +133,14 @@ def policy_findings(value: object) -> list[dict[str, str]]:
             servers = http.get("servers")
             if isinstance(servers, dict):
                 https_port = http.get("https_port", 443)
+                https_suffix = f":{https_port}" if type(https_port) is int and 1 <= https_port <= 65535 else None
                 for server in servers.values():
                     if not isinstance(server, dict):
                         continue
                     listeners = server.get("listen")
                     https = bool(server.get("tls_connection_policies")) or (
-                        isinstance(listeners, list) and any(
-                            isinstance(address, str) and address.endswith(f":{https_port}") for address in listeners
+                        https_suffix is not None and isinstance(listeners, list) and any(
+                            isinstance(address, str) and address.endswith(https_suffix) for address in listeners
                         )
                     )
                     if https and not any(map(_has_hsts, _objects(server.get("routes")))):
@@ -180,12 +182,48 @@ def policy_findings(value: object) -> list[dict[str, str]]:
     return [{"rule_id": rule, "message": message} for rule, message in RULES.items() if rule in found]
 
 
+def _caddyfile_lines(source: str) -> dict[str, int]:
+    # Mask comments and quoted tokens while preserving source line numbers.
+    masked = re.sub(
+        r'"(?:[^"\\]|\\[\s\S])*"|`[^`]*`|#[^\n]*',
+        lambda match: re.sub(r"[^\n]", " " if match[0].startswith("#") else "~", match[0]),
+        source,
+    )
+    if any(token in masked for token in ("<<", "\\", "{$")) or re.search(r"\bimport\b", masked):
+        return {}
+    # shortcut: map unique literal directives, add source-aware adaptation for more rules or imports.
+    lines = {}
+    browse = []
+    file_server_block = False
+    for number, line in enumerate(masked.split("\n"), 1):
+        tokens = line.split()
+        if not tokens:
+            continue
+        if tokens[0] == "file_server":
+            if "browse" in tokens[1:]:
+                browse.append(number)
+            file_server_block = tokens[-1] == "{"
+        elif file_server_block:
+            if tokens[0] == "browse":
+                browse.append(number)
+            if "}" in tokens or "{" in tokens:
+                file_server_block = False
+    if len(browse) == 1:
+        lines["CADDY003"] = browse[0]
+    if not re.search(r"^[ \t]*(?:local_certs|issuer|cert_issuer)\b", masked, re.MULTILINE):
+        tls = list(re.finditer(r"^[ \t]*tls[ \t]+internal[ \t]*$", masked, re.MULTILINE))
+        if len(tls) == 1:
+            lines["CADDY006"] = masked.count("\n", 0, tls[0].start()) + 1
+    return lines
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="Caddy JSON file, relative to the repository root for GitHub uploads")
     parser.add_argument("--caddyfile-stdin", action="store_true", help="Adapt a Caddyfile from stdin; config is its SARIF source path")
     parser.add_argument("--fail-on-findings", action="store_true", help="Exit 1 when checks report findings")
     args = parser.parse_args()
+    lines = {}
     try:
         if args.caddyfile_stdin:
             data = sys.stdin.buffer.read(MAX_CONFIG_BYTES + 1)
@@ -195,12 +233,14 @@ def main() -> None:
         if len(data) > MAX_CONFIG_BYTES:
             raise ValueError("Config exceeds the 1 MiB input limit")
         if args.caddyfile_stdin:
-            adapted = adapt_caddyfile(data.decode("utf-8"), strict_imports=True)
+            caddyfile = data.decode("utf-8")
+            adapted = adapt_caddyfile(caddyfile, strict_imports=True)
             if adapted.get("unmatched_import"):
                 parser.error("Caddyfile import glob matched no files. Supply a standalone Caddyfile.")
             if not adapted["ok"]:
                 parser.error("Caddyfile adaptation failed")
             config = adapted["config"]
+            lines = _caddyfile_lines(caddyfile)
         else:
             config = validate_json_object(json.loads(data))
         bounded_json(config)
@@ -210,13 +250,16 @@ def main() -> None:
         parser.error(str(exc))
 
     uri = args.config.as_uri() if args.config.is_absolute() else quote(args.config.as_posix())
-    results = [
-        {
-            "ruleId": finding["rule_id"], "level": "warning", "message": {"text": finding["message"]},
-            "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
-        }
-        for finding in policy_findings(config)
-    ]
+    results = []
+    for finding in policy_findings(config):
+        rule = finding["rule_id"]
+        location = {"artifactLocation": {"uri": uri}}
+        if rule in lines:
+            location["region"] = {"startLine": lines[rule]}
+        results.append({
+            "ruleId": rule, "level": "warning", "message": {"text": finding["message"]},
+            "locations": [{"physicalLocation": location}],
+        })
     driver = {
         "name": "caddy-policy-scan",
         "rules": [{"id": rule, "shortDescription": {"text": message}} for rule, message in RULES.items()],

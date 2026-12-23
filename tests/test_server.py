@@ -169,6 +169,24 @@ async def test_validate_caddyfile_text_tool():
 
 
 @pytest.mark.asyncio
+@respx.mock
+async def test_validation_diagnostics_are_redacted():
+    respx.get(f"{BASE}/config/").respond(json={})
+    done = type("C", (), {
+        "returncode": 1, "stdout": "fixture stdout",
+        "stderr": 'invalid Bearer fixture {"password": "fixture \\"quoted\\" value"}',
+    })()
+    with patch("caddy_mcp.caddyfile._run_caddy", return_value=done):
+        results = [
+            await call("validate_caddyfile_text", {"caddyfile": "nope {"}),
+            (await call("load_config", {"config": {}}))["validation"],
+        ]
+    for result in results:
+        assert "stdout" not in result
+        assert result["stderr"] == 'invalid [REDACTED] {"password": [REDACTED]}'
+
+
+@pytest.mark.asyncio
 async def test_adapt_caddyfile_text_tool_dry_run_and_real():
     assert (await call("adapt_caddyfile_text", {"caddyfile": "x", "dry_run": True}))["dry_run"] is True
     done = type("C", (), {"returncode": 0, "stdout": json.dumps({"apps": {}}), "stderr": ""})()

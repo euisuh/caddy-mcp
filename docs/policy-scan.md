@@ -40,6 +40,8 @@ See [GitHub's SARIF upload guide](https://docs.github.com/en/code-security/how-t
 
 Use a Linux runner with Docker. The Action takes one repository-relative Caddyfile and returns a `sarif` output path. The adaptation container receives the file on stdin and has no workspace mounts or network access. Unmatched import globs fail the scan. External imports require preparing a standalone input or using the JSON workflow above.
 
+For standalone Caddyfiles, SARIF points to an unambiguous `tls internal` directive or `browse` token in a `file_server` directive. Ambiguous matches, imports, other rules, and JSON scans use file-level locations.
+
 ```yaml
 permissions:
   contents: read
