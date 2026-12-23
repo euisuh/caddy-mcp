@@ -1,0 +1,9 @@
+*
+!Dockerfile
+!requirements-container.txt
+!pyproject.toml
+!README.md
+!LICENSE
+!caddy_mcp/
+!caddy_mcp/*.py
+!caddy_mcp/py.typed

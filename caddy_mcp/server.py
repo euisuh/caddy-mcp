@@ -113,7 +113,6 @@ def build_server() -> FastMCP:
             """Provision a trusted Caddyfile locally for validation without loading it."""
             return validate_caddyfile(caddyfile)
 
-    if local_validation:
         @mcp.tool(annotations={"readOnlyHint": True})
         def adapt_caddyfile_text(caddyfile: str, dry_run: bool = False) -> dict[str, Any]:
             """Convert a trusted Caddyfile to JSON."""
@@ -125,8 +124,8 @@ def build_server() -> FastMCP:
         if (config is None) == (caddyfile_text is None):
             raise ValueError("Provide exactly one of config or caddyfile_text.")
         if caddyfile_text is not None:
-            if not local_validation:
-                raise ValueError("Enable CADDY_ENABLE_LOCAL_VALIDATION to compare trusted Caddyfile text.")
+            if not local_validation or read_only:
+                raise ValueError("Comparing Caddyfile text requires write mode and CADDY_ENABLE_LOCAL_VALIDATION.")
             adapted = adapt_caddyfile(caddyfile_text)
             if not adapted["ok"]:
                 return adapted

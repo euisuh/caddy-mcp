@@ -77,7 +77,7 @@ async def test_tool_registry():
 async def test_read_only_hides_mutating_tools(monkeypatch):
     monkeypatch.setenv("CADDY_READ_ONLY", "1")
     async with Client(build_server()) as client:
-        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING - PROVISIONING
+        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING - PROVISIONING - {"adapt_caddyfile_text"}
 
 
 @pytest.mark.asyncio
@@ -160,9 +160,10 @@ async def test_load_config_tool_dry_run_then_apply():
 async def test_patch_config_tool_dry_run_then_apply():
     route = respx.patch(f"{BASE}/config/apps/http/servers/srv0/listen").mock(return_value=httpx.Response(200))
     args = {"path": "/config/apps/http/servers/srv0/listen", "value": [":8443"]}
-    tag = '"/config/apps/http/servers/srv0/listen revision"'
-    respx.get(f"{BASE}/config/apps/http/servers/srv0/listen").mock(
-        return_value=httpx.Response(200, json=[":443"], headers={"ETag": tag}),
+    tag = '"/config/ revision"'
+    respx.get(f"{BASE}/config/").respond(
+        json={"apps": {"http": {"servers": {"srv0": {"listen": [":443"]}}}}},
+        headers={"ETag": tag},
     )
     preview = await call("patch_config", args)
     assert preview["before"] == [":443"] and preview["after"] == [":8443"]
@@ -321,10 +322,9 @@ async def test_lint_config_and_previews_share_policy_findings():
     path = "apps/http/servers/demo"
     config = {"apps": {"http": {"servers": {"demo": server}}}}
     findings = await call("lint_config", {"config": config})
-    assert [finding["rule_id"] for finding in findings] == ["CADDY003", "CADDY004"]
+    assert [finding["rule_id"] for finding in findings] == ["CADDY003", "CADDY004", "CADDY009"]
     assert not respx.calls
-    respx.get(f"{BASE}/config/").respond(json={})
-    respx.get(f"{BASE}/config/{path}").respond(json={})
+    respx.get(f"{BASE}/config/").respond(json={"apps": {"http": {"servers": {"demo": {}}}}})
     with patch("caddy_mcp.client.validate_json_config", return_value={"valid": True}):
         assert (await call("load_config", {"config": config}))["policy_findings"] == findings
     assert (await call("patch_config", {"path": path, "value": server}))["policy_findings"] == findings
@@ -340,7 +340,7 @@ def test_read_only_accepts_on_and_rejects_typos(monkeypatch):
 async def test_read_only_on_hides_mutations(monkeypatch):
     monkeypatch.setenv("CADDY_READ_ONLY", "on")
     async with Client(build_server()) as client:
-        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING - PROVISIONING
+        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING - PROVISIONING - {"adapt_caddyfile_text"}
 
 
 @pytest.mark.asyncio
@@ -385,3 +385,49 @@ async def test_diff_caddyfile_requires_opt_in_and_adapts(monkeypatch):
     with patch("caddy_mcp.server.adapt_caddyfile", return_value={"ok": True, "config": {"apps": {}}}):
         result = await call("diff_config", args)
     assert result["patch"] == [{"op": "add", "path": "/apps", "value": {}}]
+
+
+@pytest.mark.asyncio
+async def test_read_only_disables_caddyfile_diff_even_with_local_validation():
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("CADDY_READ_ONLY", "1")
+        with patch("caddy_mcp.server.adapt_caddyfile") as adapt:
+            with pytest.raises(ToolError, match="requires write mode"):
+                await call("diff_config", {"caddyfile_text": ":8080"})
+            adapt.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_slow_upload_times_out_and_releases_its_buffer(monkeypatch):
+    import asyncio
+
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from caddy_mcp.http import RequestBodyLimitMiddleware
+
+    monkeypatch.setattr("caddy_mcp.http.MAX_BUFFERED_REQUESTS", 1)
+    monkeypatch.setattr("caddy_mcp.http.BODY_READ_TIMEOUT", 0.1)
+    started = asyncio.Event()
+
+    async def echo(scope, receive, send):
+        await Response(await Request(scope, receive).body())(scope, receive, send)
+
+    async def slow_body():
+        yield b"first chunk"
+        started.set()
+        await asyncio.Event().wait()
+
+    app = RequestBodyLimitMiddleware(echo)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        slow = asyncio.create_task(client.post("/", content=slow_body()))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            assert (await client.post("/", content=b"second")).status_code == 503
+            assert (await asyncio.wait_for(slow, timeout=1)).status_code == 408
+            recovered = await client.post("/", content=b"third")
+            assert recovered.status_code == 200 and recovered.content == b"third"
+        finally:
+            if not slow.done():
+                slow.cancel()
+                await asyncio.gather(slow, return_exceptions=True)

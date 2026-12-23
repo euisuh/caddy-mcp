@@ -64,7 +64,7 @@ Keep a desired JSON config in version control. Collect each instance's active `c
 }
 ```
 
-This call reports `edge-west` as drifted and proposes replacing `/logging/logs/default/level` with `INFO`. The tool compares up to 16 snapshots offline, including in read-only mode. Each patch contains at most 200 operations and reports whether it was truncated. Review the proposals before applying changes through each instance's ETag-protected workflow. Compare full snapshots against a baseline shared by those instances.
+This call reports `edge-west` as drifted and proposes replacing `/logging/logs/default/level` with `INFO`. The tool compares up to 16 snapshots offline, including in read-only mode. Each patch contains at most 200 operations. The shared response budget can truncate patches or mark later reports as `skipped`. The `drifted` list still covers all supplied snapshots. Review the proposals before applying changes through each instance's ETag-protected workflow. Compare full snapshots against a baseline shared by those instances.
 
 ## Quick start
 
@@ -124,16 +124,16 @@ This MCP session against a test fixture changes one proxy upstream. Pass the ETa
 [{"server":"demo","route_index":0,"hosts":["app.home.lan"],"upstreams":[{"dial":"app:3000"}]}]
 
 > patch_config({"path":"apps/http/servers/demo/routes/0/handle/0/upstreams/0/dial","value":"app:4000"})
-{"dry_run":true,"method":"PATCH","path":"/config/apps/http/servers/demo/routes/0/handle/0/upstreams/0/dial","value":"app:4000","before":"app:3000","after":"app:4000","etag":"\"/config/apps/http/servers/demo/routes e6734efee1d0e52f\"","warnings":[],"policy_findings":[]}
+{"dry_run":true,"method":"PATCH","path":"/config/apps/http/servers/demo/routes/0/handle/0/upstreams/0/dial","value":"app:4000","before":"app:3000","after":"app:4000","etag":"\"/config/ e6734efee1d0e52f\"","warnings":[],"policy_findings":[],"new_findings":[]}
 
-> patch_config({"path":"apps/http/servers/demo/routes/0/handle/0/upstreams/0/dial","value":"app:4000","dry_run":false,"if_match":"\"/config/apps/http/servers/demo/routes e6734efee1d0e52f\""})
+> patch_config({"path":"apps/http/servers/demo/routes/0/handle/0/upstreams/0/dial","value":"app:4000","dry_run":false,"if_match":"\"/config/ e6734efee1d0e52f\""})
 {"ok":true}
 
 > get_upstream_health({})
 [{"address":"app:4000","num_requests":0,"fails":0}]
 ```
 
-To review config drift, pass `config` or `caddyfile_text` to `diff_config`. Caddyfile adaptation requires local validation to be enabled and expects trusted input. The result contains the root ETag and up to 200 RFC 6902 operations. When `truncated` is true, the list is partial. Apply the full candidate with `load_config` and the returned ETag.
+To review config drift, pass `config` or `caddyfile_text` to `diff_config`. Caddyfile adaptation requires write mode, local validation, and trusted input. The result contains the root ETag and up to 200 RFC 6902 operations. When `truncated` is true, the list is partial. Apply the full candidate with `load_config` and the returned ETag.
 
 ## Docker sidecar
 
@@ -159,7 +159,7 @@ If Caddy is already on a private Docker network, connect the sidecar to that net
 ## Safety model
 
 - Mutation tools default to previews. Keep `CADDY_READ_ONLY=1` for inspection-only deployments.
-- Applies require an ETag by default. Pass a root ETag to `load_config` and use the preview ETag for `patch_config`. For paths with numeric segments, the preview uses a single snapshot of the scope before the first numeric segment. This protects indexed writes against reordering in the outermost array and also covers numeric object keys conservatively. That scope or an ancestor is required for guarded applies. A stale ETag causes HTTP 412. Read again before retrying. Guarded full replacements use Caddy's `/config/` endpoint. [Caddy API concurrency documentation](https://caddyserver.com/docs/api#concurrent-config-changes)
+- Applies require an ETag by default. Pass a root ETag to `load_config` and use the preview ETag for `patch_config`. Patch previews return the ETag from a single root snapshot. For indexed writes with an ETag obtained separately, the ETag must cover the path before the first numeric segment or an ancestor. Bulk append uses POST to an array path ending in `/...`, with an array payload and a root ETag. A stale ETag causes HTTP 412. Re-read the config before retrying a stale or unknown-outcome write. Guarded full replacements use Caddy's `/config/` endpoint. [Caddy API concurrency documentation](https://caddyserver.com/docs/api#concurrent-config-changes)
 - Candidate JSON and Caddyfile text are limited to 1 MiB, including the combined fleet input. JSON nesting is capped at 64 levels. Serialized previews and proxy inventories are capped at 4 MiB. HTTP and SSE reject POST bodies larger than 8 MiB with HTTP 413.
 - Previews warn when a change could disrupt the admin API. Pass `allow_admin_change=True` to apply an admin change or edit the config root with `patch_config`. Use `load_config` to replace the root while preserving the admin settings.
 - Leave local validation disabled for untrusted input. The subprocess has a scrubbed environment, a temporary home and working directory, a 15-second timeout, and caps on input, output and concurrent checks. Caddy can still read files accessible to its OS user and provision modules during validation.
@@ -168,9 +168,9 @@ If Caddy is already on a private Docker network, connect the sidecar to that net
 
 ## Offline policy checks
 
-`lint_config({"config": {...}})` scans a complete candidate, including in read-only mode. Load previews include the same advisory `policy_findings`. Patch previews scan the supplied value for rules whose relevant settings are present in that value. For leaf edits that depend on surrounding context, scan the complete candidate with `lint_config`.
+`lint_config({"config": {...}})` scans a complete candidate, including in read-only mode. Load previews include the same advisory `policy_findings`. Patch previews simulate the edit on the root snapshot and report newly triggered rule IDs in `new_findings`. The existing `policy_findings` field returns the same list.
 
-Run `caddy-policy-scan caddy.json > caddy.sarif` for SARIF output. See the [policy scanner guide](docs/policy-scan.md) for the rules, GitHub code scanning, and CI exit codes.
+Run `caddy-policy-scan caddy.json > caddy.sarif` for SARIF output. See the [policy scanner guide](docs/policy-scan.md) for the rules, the standalone GitHub Action for Caddyfiles, and CI exit codes.
 
 ## Development
 

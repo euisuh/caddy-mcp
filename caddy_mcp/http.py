@@ -1,3 +1,5 @@
+import asyncio
+
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -6,6 +8,8 @@ from caddy_mcp.validation import MAX_CONFIG_BYTES
 
 # Allow JSON-RPC envelopes and escaped representations of a 1 MiB config.
 MAX_REQUEST_BYTES = 8 * MAX_CONFIG_BYTES
+BODY_READ_TIMEOUT = 10
+MAX_BUFFERED_REQUESTS = 4
 
 
 class RequestBodyLimitMiddleware:
@@ -13,6 +17,7 @@ class RequestBodyLimitMiddleware:
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
+        self.buffering = 0
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST":
@@ -26,28 +31,49 @@ class RequestBodyLimitMiddleware:
             await too_large(scope, receive, send)
             return
 
+        if self.buffering >= MAX_BUFFERED_REQUESTS:
+            busy = JSONResponse({"error": "Too many concurrent request uploads"}, status_code=503)
+            await busy(scope, receive, send)
+            return
+
+        self.buffering += 1
         body = bytearray()
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
+        ready = True
+        oversized = False
+        try:
+            try:
+                async with asyncio.timeout(BODY_READ_TIMEOUT):
+                    while True:
+                        message = await receive()
+                        if message["type"] == "http.disconnect":
+                            return
+                        chunk = message.get("body", b"")
+                        if len(body) + len(chunk) > MAX_REQUEST_BYTES:
+                            oversized = True
+                            break
+                        body.extend(chunk)
+                        if not message.get("more_body", False):
+                            break
+            except TimeoutError:
+                timeout = JSONResponse({"error": "Request body read timed out"}, status_code=408)
+                await timeout(scope, receive, send)
                 return
-            chunk = message.get("body", b"")
-            if len(body) + len(chunk) > MAX_REQUEST_BYTES:
+
+            if oversized:
                 await too_large(scope, receive, send)
                 return
-            body.extend(chunk)
-            if not message.get("more_body", False):
-                break
 
-        ready = True
+            async def replay() -> Message:
+                nonlocal ready
+                if ready:
+                    payload = bytes(body)
+                    body.clear()
+                    ready = False
+                    self.buffering -= 1
+                    return {"type": "http.request", "body": payload}
+                return await receive()
 
-        async def replay() -> Message:
-            nonlocal ready
+            await self.app(scope, replay, send)
+        finally:
             if ready:
-                ready = False
-                payload = bytes(body)
-                body.clear()
-                return {"type": "http.request", "body": payload}
-            return await receive()
-
-        await self.app(scope, replay, send)
+                self.buffering -= 1

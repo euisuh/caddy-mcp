@@ -125,7 +125,7 @@ def test_proxy_health_and_route_edits(live_caddy):
 
     indexed = live_caddy.patch_config(f"{path}/0", new_route, method="POST")
     assert indexed["after"] == [route, new_route]
-    assert indexed["etag"] == live_caddy.get_config(path)["etag"]
+    assert indexed["etag"] == live_caddy.get_config()["etag"]
     live_caddy.patch_config(f"{path}/0", new_route, method="POST", dry_run=False, if_match=indexed["etag"])
     assert live_caddy.get_config(path)["config"] == indexed["after"]
 
@@ -163,7 +163,7 @@ def test_nested_patch_rejects_concurrent_route_reorder(live_caddy):
     leaf_tag = live_caddy.get_config(leaf_path)["etag"]
     preview = live_caddy.patch_config(leaf_path, "127.0.0.1:39082")
     assert preview["before"] == upstream
-    assert preview["etag"] == live_caddy.get_config(array_path)["etag"]
+    assert preview["etag"] == live_caddy.get_config()["etag"]
 
     live_caddy.patch_config(array_path, routes[::-1], dry_run=False, if_match=preview["etag"])
     assert live_caddy.get_config(leaf_path)["etag"] == leaf_tag
@@ -243,7 +243,7 @@ async def test_readme_indexed_patch(live_caddy, monkeypatch):
 
     async with Client(build_server()) as mcp:
         preview = (await mcp.call_tool("patch_config", preview_args)).data
-        scope = '"/config/apps/http/servers/demo/routes '
+        scope = '"/config/ '
         assert expected["etag"].startswith(scope)
         assert preview["etag"].startswith(scope)
         assert preview == {**expected, "etag": preview["etag"]}

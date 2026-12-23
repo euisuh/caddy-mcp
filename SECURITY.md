@@ -26,3 +26,6 @@ Include:
 - Set `MCP_BEARER_TOKEN` for HTTP and SSE deployments that can be reached beyond localhost.
 - Set `CADDY_READ_ONLY=1` when the assistant only needs to inspect routes and upstreams.
 - Write-mode clients can change the active Caddy config or stop Caddy. Keep write-mode clients limited to trusted operators.
+- Local Caddyfile adaptation and validation require `CADDY_ENABLE_LOCAL_VALIDATION=1` and write mode. Trust the input because Caddy can read files during adaptation, including through imports.
+- HTTP and SSE buffer at most four incoming POST bodies per middleware instance. Each body is limited to 8 MiB and has a 10-second read deadline.
+- The policy scan Action streams a single Caddyfile to a container with networking disabled, a read-only root filesystem, resource limits, and no checkout or host mounts. Use a standalone Caddyfile or provide adapted JSON to the CLI for configurations with external imports.

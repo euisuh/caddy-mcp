@@ -57,3 +57,46 @@ def test_policy_clean_and_invalid_config(tmp_path, monkeypatch, capsys):
 ])
 def test_admin_wildcard_address_variants(listen, flagged):
     assert bool(policy_findings({"admin": {"listen": listen}})) is flagged
+
+
+@pytest.mark.parametrize(("admin", "flagged"), [
+    ({"listen": "192.0.2.2:2019"}, True),
+    ({"listen": "127.0.0.2:2019"}, False),
+    ({"listen": "localhost:2019", "remote": {"listen": ":2021"}}, False),
+    ({"disabled": True, "listen": "192.0.2.2:2019"}, False),
+])
+def test_plaintext_admin_listener(admin, flagged):
+    assert ("CADDY005" in [item["rule_id"] for item in policy_findings({"admin": admin})]) is flagged
+
+
+@pytest.mark.parametrize(("caddyfile", "expected"), [
+    (
+        "example.com {\n tls internal\n reverse_proxy 1.1.1.1:80\n file_server\n}",
+        ["CADDY006", "CADDY007", "CADDY008", "CADDY009"],
+    ),
+    (
+        "example.com {\n header Strict-Transport-Security max-age=3600\n"
+        " reverse_proxy https://1.1.1.1\n file_server {\n hide .*\n }\n}",
+        [],
+    ),
+    (
+        "localhost {\n tls internal\n header Strict-Transport-Security max-age=3600\n"
+        " reverse_proxy 192.168.1.1:80\n}",
+        [],
+    ),
+])
+def test_caddyfile_input_emits_sarif_for_source(caddyfile, expected):
+    import shutil
+    import subprocess
+
+    if shutil.which("caddy") is None:
+        pytest.skip("Caddy is required for Caddyfile adaptation")
+    result = subprocess.run(
+        [sys.executable, "-m", "caddy_mcp.policy", "--caddyfile-stdin", "--fail-on-findings", "conf/Caddy file"],
+        input=caddyfile, text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == bool(expected), result.stderr
+    findings = json.loads(result.stdout)["runs"][0]["results"]
+    assert [finding["ruleId"] for finding in findings] == expected
+    for finding in findings:
+        assert finding["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "conf/Caddy%20file"

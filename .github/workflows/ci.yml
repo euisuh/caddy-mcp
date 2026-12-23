@@ -51,3 +51,17 @@ jobs:
       - name: Build hash-locked Docker image
         if: matrix.python-version == '3.12'
         run: docker build .
+      - name: Create policy scan fixture
+        if: matrix.python-version == '3.12'
+        run: printf '%s\n' 'example.com {' '  tls internal' '  respond "ok"' '}' > policy-test.Caddyfile
+      - uses: ./
+        if: matrix.python-version == '3.12'
+        id: policy
+        with:
+          caddyfile: policy-test.Caddyfile
+      - name: Verify policy scan report
+        if: matrix.python-version == '3.12'
+        env:
+          SARIF: ${{ steps.policy.outputs.sarif }}
+        run: |
+          python -c 'import json, sys; results = json.load(open(sys.argv[1]))["runs"][0]["results"]; assert [item["ruleId"] for item in results] == ["CADDY006", "CADDY007"]' "$SARIF"
