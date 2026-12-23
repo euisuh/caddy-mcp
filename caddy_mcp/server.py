@@ -14,7 +14,7 @@ from caddy_mcp.caddyfile import adapt_caddyfile, local_validation_enabled, valid
 from caddy_mcp.client import CaddyAdminClient, CaddyAPIError, ConfigMethod, diff_fleet
 from caddy_mcp.http import RequestBodyLimitMiddleware
 from caddy_mcp.policy import policy_findings
-from caddy_mcp.validation import bounded_json
+from caddy_mcp.validation import bounded_json, redact
 
 
 def _boolean_setting(name: str, default: bool = False) -> bool:
@@ -53,7 +53,8 @@ def build_server() -> FastMCP:
     read_only = _boolean_setting("CADDY_READ_ONLY")
     require_etag = _boolean_setting("CADDY_REQUIRE_ETAG", default=not read_only)
     local_validation = local_validation_enabled()
-    client = CaddyAdminClient(os.environ.get("CADDY_ADMIN_URL"))
+    expose_secrets = _boolean_setting("CADDY_EXPOSE_SECRETS")
+    client = CaddyAdminClient(os.environ.get("CADDY_ADMIN_URL"), expose_secrets=expose_secrets)
 
     @asynccontextmanager
     async def lifespan(_server):
@@ -116,7 +117,8 @@ def build_server() -> FastMCP:
         @mcp.tool(annotations={"readOnlyHint": True})
         def adapt_caddyfile_text(caddyfile: str, dry_run: bool = False) -> dict[str, Any]:
             """Convert a trusted Caddyfile to JSON."""
-            return adapt_caddyfile(caddyfile, dry_run=dry_run)
+            result = adapt_caddyfile(caddyfile, dry_run=dry_run)
+            return result if expose_secrets else redact(result)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def diff_config(config: dict | None = None, caddyfile_text: str | None = None) -> dict[str, Any]:
@@ -128,11 +130,14 @@ def build_server() -> FastMCP:
                 raise ValueError("Comparing Caddyfile text requires write mode and CADDY_ENABLE_LOCAL_VALIDATION.")
             adapted = adapt_caddyfile(caddyfile_text)
             if not adapted["ok"]:
-                return adapted
+                return adapted if expose_secrets else redact(adapted)
             config = adapted["config"]
         return client.diff_config(config)
 
-    mcp.tool(annotations={"readOnlyHint": True})(diff_fleet)
+    @mcp.tool(name="diff_fleet", annotations={"readOnlyHint": True})
+    def compare_fleet(desired: dict, snapshots: dict[str, dict]) -> dict[str, Any]:
+        """Compare named snapshots with a shared desired config."""
+        return diff_fleet(desired, snapshots, expose_secrets=expose_secrets)
 
     if not read_only:
         @mcp.tool(annotations={"destructiveHint": True})
@@ -156,6 +161,7 @@ def build_server() -> FastMCP:
                 path, value, dry_run=dry_run, if_match=if_match, method=method, allow_admin_change=allow_admin_change,
             )
 
+    if not read_only and _boolean_setting("CADDY_ALLOW_STOP"):
         @mcp.tool(annotations={"destructiveHint": True, "idempotentHint": False})
         def stop_caddy(dry_run: bool = True) -> Any:
             """Stop the Caddy process via POST /stop. Defaults to dry_run."""

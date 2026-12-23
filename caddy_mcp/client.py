@@ -15,6 +15,9 @@ from caddy_mcp.validation import (
     bounded_json,
     normalize_admin_url,
     normalize_config_path,
+    redact,
+    reject_redaction_markers,
+    secret_path,
     validate_json_object,
 )
 
@@ -35,13 +38,18 @@ class CaddyAPIError(RuntimeError):
         self.method = method
         self.path = path
         self.status_code = status_code
+        self.outcome_unknown = outcome_unknown
 
 
 class CaddyAdminClient:
-    def __init__(self, admin_url: str | None = None, timeout: float = 10.0) -> None:
+    def __init__(self, admin_url: str | None = None, timeout: float = 10.0, *, expose_secrets: bool = False) -> None:
         self.admin_url = normalize_admin_url(admin_url)
+        self.expose_secrets = expose_secrets
+        socket_path = self.admin_url.removeprefix("unix/") if self.admin_url.startswith("unix/") else None
         self._http = httpx.Client(
-            base_url=self.admin_url, timeout=timeout, trust_env=False, headers={"Accept-Encoding": "identity"},
+            base_url="http://localhost" if socket_path else self.admin_url,
+            transport=httpx.HTTPTransport(uds=socket_path) if socket_path else None,
+            timeout=timeout, trust_env=False, headers={"Accept-Encoding": "identity"},
         )
 
     def close(self) -> None:
@@ -52,12 +60,13 @@ class CaddyAdminClient:
     ) -> Any:
         try:
             with self._http.stream(method, path, **kwargs) as response:
+                unknown = method != "GET"
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
-                    raise CaddyAPIError(method, path, response.status_code, "Unexpected compressed response.")
+                    raise CaddyAPIError(method, path, response.status_code, "Unexpected compressed response.", outcome_unknown=unknown)
                 content = bytearray()
                 for chunk in response.iter_bytes(chunk_size=64 * 1024):
                     if len(content) + len(chunk) > MAX_RESPONSE_BYTES:
-                        raise CaddyAPIError(method, path, response.status_code, "Response exceeded the admin API size limit.")
+                        raise CaddyAPIError(method, path, response.status_code, "Response exceeded the admin API size limit.", outcome_unknown=unknown)
                     content.extend(chunk)
                 response = httpx.Response(response.status_code, headers=response.headers, content=bytes(content))
         except httpx.HTTPError as exc:
@@ -70,10 +79,10 @@ class CaddyAdminClient:
             elif response.is_client_error or response.is_server_error:
                 try:
                     error = response.json()
-                except ValueError:
+                except (ValueError, RecursionError):
                     error = None
                 if isinstance(error, dict) and isinstance(error.get("error"), str):
-                    detail = error["error"][:500]
+                    detail = self._visible(error["error"][:500])
             raise CaddyAPIError(method, path, response.status_code, detail)
         if not response.content and method != "GET":
             return {"ok": True}
@@ -81,18 +90,25 @@ class CaddyAdminClient:
             body = response.json()
         except (ValueError, RecursionError):
             if allow_text and response.headers.get("content-type", "").split(";")[0] == "text/plain":
-                return {"ok": True, "body": response.text}
-            raise CaddyAPIError(method, path, response.status_code, "Expected JSON response.") from None
-        if method != "GET" and body != {"ok": True}:
-            raise CaddyAPIError(method, path, response.status_code, "Unexpected mutation response.")
+                return {"ok": True, "body": self._visible(response.text)}
+            raise CaddyAPIError(method, path, response.status_code, "Expected JSON response.", outcome_unknown=method != "GET") from None
+        if method != "GET" and (
+            not isinstance(body, dict) or len(body) != 1 or body.get("ok") is not True
+        ):
+            raise CaddyAPIError(method, path, response.status_code, "Unexpected mutation response.", outcome_unknown=True)
         return {"config": body, "etag": response.headers.get("etag")} if with_etag else body
 
     def get_config(self, path: str | None = None) -> dict[str, Any]:
         clean = normalize_config_path(path)
-        return self._request("GET", f"/config/{clean}", with_etag=True)
+        current = self._request("GET", f"/config/{clean}", with_etag=True)
+        current["config"] = self._visible(current["config"], list(map(unquote, clean.split("/"))))
+        return current
+
+    def _visible(self, value: Any, parts: list[str] | None = None) -> Any:
+        return value if self.expose_secrets else redact(value, sensitive=secret_path(parts or []))
 
     def _root_config(self) -> tuple[dict, str | None]:
-        current = self.get_config()
+        current = self._request("GET", "/config/", with_etag=True)
         before = current["config"]
         if before is None:
             before = {}
@@ -106,7 +122,7 @@ class CaddyAdminClient:
         before, etag = self._root_config()
         bounded_json(before, limit=MAX_RESPONSE_BYTES)
         limit = MAX_PREVIEW_BYTES - len(bounded_json({"etag": etag}).encode("utf-8"))
-        result = {"etag": etag, **_config_diff(before, config, limit=limit)}
+        result = {"etag": etag, **_config_diff(self._visible(before), self._visible(config), limit=limit)}
         bounded_json(result, limit=MAX_PREVIEW_BYTES)
         return result
 
@@ -114,6 +130,7 @@ class CaddyAdminClient:
         self, config: dict, dry_run: bool = True, if_match: str | None = None, allow_admin_change: bool = False,
     ) -> Any:
         payload = bounded_json(validate_json_object(config, "config"))
+        reject_redaction_markers(payload)
         if if_match is not None and not if_match.startswith('"/config/ '):
             raise ValueError("load_config requires the root ETag from get_config")
         path = "/config/" if if_match else "/load"
@@ -138,8 +155,8 @@ class CaddyAdminClient:
                 else {"valid": None, "stderr": "Enable CADDY_ENABLE_LOCAL_VALIDATION for trusted inputs."}
             )
             result = {
-                "dry_run": True, "method": "POST", "path": path, "config": config,
-                "etag": etag, "validation": validation, "warnings": warnings,
+                "dry_run": True, "method": "POST", "path": path, "config": self._visible(config),
+                "etag": etag, "validation": self._visible(validation), "warnings": warnings,
                 "policy_findings": policy_findings(config),
                 "changes": {
                     "added": sorted(config.keys() - before.keys()),
@@ -160,6 +177,7 @@ class CaddyAdminClient:
         if method not in {"PATCH", "PUT", "POST", "DELETE"}:
             raise ValueError("Unsupported config mutation method")
         payload = bounded_json(value)
+        reject_redaction_markers(payload)
         if len(path) > 4096:
             raise ValueError("Config path exceeds the 4096-character limit")
         clean = normalize_config_path(path)
@@ -179,29 +197,9 @@ class CaddyAdminClient:
         warnings = [ADMIN_CHANGE_WARNING] if root_key in {"", "admin", "..."} else []
         if warnings and not dry_run and not allow_admin_change:
             raise ValueError(ADMIN_CHANGE_WARNING)
-        if dry_run or append_many:
-            root, etag = self._root_config()
-            bounded_json(root, limit=MAX_RESPONSE_BYTES)
-            existing = policy_findings(root) if dry_run else []
-            before, after, candidate = _preview_patch(root, parts, value, method, api_path)
-            if dry_run:
-                findings = [finding for finding in policy_findings(candidate) if finding not in existing]
-                result = {
-                    "dry_run": True, "method": method, "path": api_path, "value": value,
-                    "before": before, "after": after, "etag": etag, "warnings": warnings,
-                    "policy_findings": findings, "new_findings": findings,
-                }
-                bounded_json(result, limit=MAX_PREVIEW_BYTES)
-                return result
-            if if_match is not None and not if_match.startswith('"/config/ '):
+        if if_match and not dry_run:
+            if append_many and not if_match.startswith('"/config/ '):
                 raise ValueError("Bulk append requires a root ETag.")
-            if if_match is not None and if_match != etag:
-                raise CaddyAPIError(method, api_path, 412, "Config changed since read. Fetch it again before retrying.")
-            if not etag:
-                raise ValueError("Caddy must supply a root ETag to verify the bulk append target.")
-            if_match = etag
-        headers = {"If-Match": if_match} if if_match else {}
-        if if_match:
             scope = if_match.removeprefix('"').partition(" ")[0].rstrip("/")
             target = unquote(api_path).rstrip("/")
             if not scope.startswith("/config") or (
@@ -218,6 +216,33 @@ class CaddyAdminClient:
                 required = unquote(array_scope).rstrip("/")
                 if scope != required and not required.startswith(f"{scope}/"):
                     raise ValueError("Indexed mutations require the outermost array ETag or an ancestor ETag.")
+        root, etag = self._root_config()
+        if if_match and not dry_run:
+            current_tag = etag
+            if scope != "/config":
+                scoped_path = "/".join(segments[:scope.count("/") - 1])
+                scoped = self._request("GET", f"/config/{scoped_path}", with_etag=True)
+                current_tag = scoped["etag"]
+            if if_match != current_tag:
+                raise CaddyAPIError(method, api_path, 412, "Config changed since read. Fetch it again before retrying.")
+        if dry_run:
+            bounded_json(root, limit=MAX_RESPONSE_BYTES)
+        existing = policy_findings(root) if dry_run else []
+        before, after, candidate = _preview_patch(root, parts, value, method, api_path)
+        bounded_json(candidate, limit=MAX_RESPONSE_BYTES)
+        if dry_run:
+            findings = [finding for finding in policy_findings(candidate) if finding not in existing]
+            result = {
+                "dry_run": True, "method": method, "path": api_path, "value": self._visible(value, parts),
+                "before": self._visible(before, parts), "after": self._visible(after, parts),
+                "etag": etag, "warnings": warnings, "policy_findings": findings, "new_findings": findings,
+            }
+            bounded_json(result, limit=MAX_PREVIEW_BYTES)
+            return result
+        if not etag:
+            raise ValueError("Caddy must supply a root ETag to guard the validated patch.")
+        # Guard the whole snapshot used for validation, even if the caller used a narrower ETag.
+        headers = {"If-Match": etag}
         if method == "DELETE":
             return self._request(method, api_path, headers=headers)
         headers["Content-Type"] = "application/json"
@@ -235,7 +260,7 @@ class CaddyAdminClient:
             return []
         if not isinstance(result, list) or any(not isinstance(item, dict) for item in result):
             raise CaddyAPIError("GET", "/reverse_proxy/upstreams", 200, "Expected an upstream list or null.")
-        return result
+        return self._visible(result)
 
     def reverse_proxy_upstreams(self) -> list[dict[str, Any]]:
         config = self.get_config()["config"]
@@ -380,11 +405,14 @@ def _config_diff(before: dict, after: dict, *, limit: int | None = None) -> dict
     return {"patch": operations, "truncated": False}
 
 
-def diff_fleet(desired: dict, snapshots: dict[str, dict]) -> dict[str, Any]:
+def diff_fleet(desired: dict, snapshots: dict[str, dict], *, expose_secrets: bool = False) -> dict[str, Any]:
     """Compare named snapshots with a shared desired config."""
     if not 1 <= len(snapshots) <= 16:
         raise ValueError("Provide 1 to 16 instance snapshots")
     bounded_json({"desired": desired, "snapshots": snapshots})
+    if not expose_secrets:
+        desired = redact(desired)
+        snapshots = {name: redact(config) for name, config in snapshots.items()}
     skipped = {"patch": [], "truncated": True, "skipped": True}
     instances = dict.fromkeys(sorted(snapshots), skipped)
     drifted = [name for name in instances if next(_diff(snapshots[name], desired), None) is not None]

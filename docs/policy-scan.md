@@ -11,12 +11,13 @@ caddy-policy-scan caddy.json > caddy.sarif
 | `CADDY001` | Enabled admin listener explicitly binds all interfaces, for example `:2019`. |
 | `CADDY002` | A reverse proxy under `apps` sets `transport.tls.insecure_skip_verify` to true. |
 | `CADDY003` | A file server enables directory browsing with a `browse` object. |
-| `CADDY004` | Static trusted proxies include an IPv4 or IPv6 zero-prefix CIDR. |
+| `CADDY004` | HTTP server static trusted proxies or reverse proxy trusted proxies include an IPv4 or IPv6 zero-prefix CIDR. |
 | `CADDY005` | The standard plaintext admin endpoint explicitly binds a non-loopback address. Wildcard binds use `CADDY001`. Caddy’s separate `admin.remote` endpoint enforces mTLS. |
 | `CADDY006` | A TLS automation policy uses the internal issuer for an explicit public-looking DNS subject. |
 | `CADDY007` | A server with TLS connection policies or a listener on the HTTPS port has no detected HSTS header set or added by a route handler. |
 | `CADDY008` | A static HTTP reverse proxy dials a globally routable IP literal without TLS. |
 | `CADDY009` | A file server lacks a `.*` basename glob in its hide list. |
+| `CADDY010` | One response header handler explicitly sets or adds both a wildcard CORS origin and credentials. Browsers reject this combination for credentialed requests. |
 
 The HTTPS, hostname, and file-serving checks use explicit config signals. They cannot establish header coverage per route, resolve DNS, or account for filesystem permissions and external proxies. See [Caddy admin configuration](https://caddyserver.com/docs/json/admin/) and [Automatic HTTPS](https://caddyserver.com/docs/automatic-https).
 
@@ -37,7 +38,7 @@ See [GitHub's SARIF upload guide](https://docs.github.com/en/code-security/how-t
 
 ## GitHub Action for Caddyfiles
 
-Use a Linux runner with Docker. The Action takes one repository-relative Caddyfile and returns a `sarif` output path. The adaptation container receives the file on stdin and has no workspace mounts or network access. External imports require preparing a standalone input or using the JSON workflow above.
+Use a Linux runner with Docker. The Action takes one repository-relative Caddyfile and returns a `sarif` output path. The adaptation container receives the file on stdin and has no workspace mounts or network access. Unmatched import globs fail the scan. External imports require preparing a standalone input or using the JSON workflow above.
 
 ```yaml
 permissions:

@@ -29,7 +29,7 @@ Inspect routes and upstream health from your MCP client. Preview changes before 
 | `lint_config` | Scan candidate Caddy JSON for advisory policy findings offline |
 | `load_config` | Preview validation and top-level changes, or replace the active config |
 | `patch_config` | Preview or edit a node: PATCH replaces, PUT creates or inserts, POST sets or appends, DELETE removes (pass `null` as value) |
-| `stop_caddy` | Preview or stop Caddy |
+| `stop_caddy` | Preview or stop Caddy when explicitly enabled |
 
 MCP resources `caddy://config` and `caddy://upstreams` expose active config and upstream health.
 
@@ -37,16 +37,18 @@ MCP resources `caddy://config` and `caddy://upstreams` expose active config and 
 
 | Variable | Default | Effect |
 |---|---|---|
-| `CADDY_ADMIN_URL` | `http://127.0.0.1:2019` | Caddy admin API base URL |
+| `CADDY_ADMIN_URL` | `http://127.0.0.1:2019` | Caddy admin API base URL or Unix socket address such as `unix//run/caddy/admin.sock` |
 | `CADDY_READ_ONLY` | `0` | `1` hides mutation and provisioning validation tools. Compose defaults to `1`. |
 | `CADDY_REQUIRE_ETAG` | `1` in write mode | Requires `if_match` to apply `load_config` and `patch_config`. |
+| `CADDY_EXPOSE_SECRETS` | `0` | `1` includes raw values in config reads, previews, and diffs. |
+| `CADDY_ALLOW_STOP` | `0` | `1` registers `stop_caddy` in write mode. |
 | `CADDY_ENABLE_LOCAL_VALIDATION` | unset | `1` enables local Caddyfile tools and JSON validation in load previews for trusted inputs |
 | `MCP_TRANSPORT` | `stdio` | `stdio`, Streamable HTTP (`http`), or legacy `sse` |
 | `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8000` | HTTP/SSE bind address and port |
 | `MCP_ALLOWED_HOSTS` | unset | Comma-separated extra HTTP authorities, such as `mcp.example.com,proxy.local:8443`. Include the port when clients send one. |
 | `MCP_BEARER_TOKEN` | unset | Required for non-loopback binds. Authenticate with `Authorization: Bearer <token>`. |
 
-Boolean settings for read-only mode and ETag enforcement accept `1/0`, `true/false`, `yes/no`, and `on/off`. Invalid values stop startup.
+The read-only, ETag, secret exposure, and stop settings accept `1/0`, `true/false`, `yes/no`, and `on/off`. Invalid values stop startup.
 
 Opt-in local validation requires a POSIX shell and a `caddy` binary on `PATH`. Match the binary's modules to the target Caddy instance. A load preview reports `validation.valid: null` when local validation is disabled.
 
@@ -160,10 +162,11 @@ If Caddy is already on a private Docker network, connect the sidecar to that net
 
 - Mutation tools default to previews. Keep `CADDY_READ_ONLY=1` for inspection-only deployments.
 - Applies require an ETag by default. Pass a root ETag to `load_config` and use the preview ETag for `patch_config`. Patch previews return the ETag from a single root snapshot. For indexed writes with an ETag obtained separately, the ETag must cover the path before the first numeric segment or an ancestor. Bulk append uses POST to an array path ending in `/...`, with an array payload and a root ETag. A stale ETag causes HTTP 412. Re-read the config before retrying a stale or unknown-outcome write. Guarded full replacements use Caddy's `/config/` endpoint. [Caddy API concurrency documentation](https://caddyserver.com/docs/api#concurrent-config-changes)
-- Candidate JSON and Caddyfile text are limited to 1 MiB, including the combined fleet input. JSON nesting is capped at 64 levels. Serialized previews and proxy inventories are capped at 4 MiB. HTTP and SSE reject POST bodies larger than 8 MiB with HTTP 413.
+- Candidate JSON and Caddyfile text are limited to 1 MiB, including the combined fleet input. JSON nesting is capped at 64 levels. Patch previews and applies check the resulting root. Applies use the checked snapshot's root ETag, even when the caller's ETag is optional. Serialized previews and proxy inventories are capped at 4 MiB. HTTP and SSE reject POST bodies larger than 8 MiB with HTTP 413.
 - Previews warn when a change could disrupt the admin API. Pass `allow_admin_change=True` to apply an admin change or edit the config root with `patch_config`. Use `load_config` to replace the root while preserving the admin settings.
 - Leave local validation disabled for untrusted input. The subprocess has a scrubbed environment, a temporary home and working directory, a 15-second timeout, and caps on input, output and concurrent checks. Caddy can still read files accessible to its OS user and provision modules during validation.
-- Admin requests ignore environment proxy settings and reject redirects. Responses must be uncompressed and are capped at 16 MiB. Error responses expose at most 500 characters from Caddy's JSON `error` field. Treat config, validation output, and errors as sensitive.
+- Structured config output redacts PEM strings and values under keys ending in token, secret, password, passphrase, or key. The marker contains eight hexadecimal characters from a SHA-256 digest. Load and patch inputs reject these markers. Use a targeted patch to preserve credentials elsewhere in the config.
+- Admin requests ignore environment proxy settings and reject redirects. Responses must be uncompressed and are capped at 16 MiB. An unreadable mutation response can mean the write already happened. Re-read config before retrying. Error responses expose at most 500 characters from Caddy's JSON `error` field. Treat config, validation output, and errors as sensitive.
 - HTTP/SSE requests require an allowed Host and, when sent, an allowed Origin. The default authorities are `localhost`, `127.0.0.1`, and `[::1]` at the configured port. Bearer auth applies to MCP endpoints when configured. `/healthz` requires an allowed Host and accepts requests without a token.
 
 ## Offline policy checks

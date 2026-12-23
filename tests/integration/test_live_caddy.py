@@ -4,12 +4,13 @@ import shutil
 import socket
 import subprocess
 import time
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
 from caddy_mcp.caddyfile import adapt_caddyfile, validate_caddyfile
-from caddy_mcp.client import CaddyAdminClient, CaddyAPIError
+from caddy_mcp.client import CaddyAdminClient, CaddyAPIError, _preview_patch
 
 if os.environ.get("CI", "").lower() in {"1", "true"} and shutil.which("caddy") is None:
     pytest.fail("CI requires Caddy for live integration tests", pytrace=False)
@@ -67,6 +68,35 @@ def test_get_config(live_caddy):
     config = live_caddy.get_config()
     assert isinstance(config, dict)
     assert "admin" in config["config"] and config["etag"]
+
+
+@pytest.mark.parametrize(("method", "path", "value"), [
+    (method, path, value)
+    for method in ("PUT", "POST", "PATCH", "DELETE")
+    for path, value in (
+        ("logging/logs/default/level", "ERROR"),
+        ("logging/logs/other/level", "ERROR"),
+        ("logging/logs/default/exclude/0", "http.log.beta"),
+        ("logging/logs/default/exclude/1", "http.log.beta"),
+    )
+] + [("POST", "logging/logs/default/exclude/...", ["http.log.beta"])])
+def test_patch_preview_matches_live_caddy(live_caddy, method, path, value):
+    root = live_caddy.get_config()["config"]
+    root["logging"] = {"logs": {"default": {"level": "WARN", "exclude": ["http.log.alpha"]}}}
+    live_caddy.load_config(root, dry_run=False)
+    api_path = f"/config/{path}"
+    args = {} if method == "DELETE" else {"json": value}
+    try:
+        live_caddy.patch_config(path, value, method=method)
+    except (CaddyAPIError, ValueError):
+        response = live_caddy._http.request(method, api_path, **args)
+        assert not response.is_success, response.text
+        assert live_caddy.get_config()["config"] == root
+    else:
+        _, _, candidate = _preview_patch(deepcopy(root), path.split("/"), value, method, api_path)
+        response = live_caddy._http.request(method, api_path, **args)
+        assert response.is_success, response.text
+        assert live_caddy.get_config()["config"] == candidate
 
 
 def test_load_config(live_caddy):

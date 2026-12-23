@@ -92,12 +92,29 @@ def test_mutation_rejects_redirects_and_non_json_responses(status, body):
 
 @respx.mock
 def test_patch_serializes_null_and_sends_etag():
+    respx.get("http://caddy.test/config/").respond(json={"logging": {}}, headers={"ETag": '"/config/ revision"'})
     route = respx.patch("http://caddy.test/config/logging").mock(return_value=httpx.Response(200))
     client = CaddyAdminClient("http://caddy.test")
     client.patch_config("logging", None, dry_run=False, if_match='"/config/ revision"')
     request = route.calls.last.request
     assert request.content == b"null"
     assert request.headers["If-Match"] == '"/config/ revision"'
+
+
+@respx.mock
+def test_patch_checks_scoped_etag_then_guards_the_validated_root():
+    base = "http://caddy.test/config/"
+    root_tag = '"/config/ revision"'
+    leaf_tag = '"/config/logging leaf"'
+    respx.get(base).respond(json={"logging": {}}, headers={"ETag": root_tag})
+    respx.get(f"{base}logging").respond(json={}, headers={"ETag": leaf_tag})
+    write = respx.patch(f"{base}logging").respond(200)
+    client = CaddyAdminClient("http://caddy.test")
+    with pytest.raises(CaddyAPIError, match="412"):
+        client.patch_config("logging", {}, dry_run=False, if_match='"/config/logging stale"')
+    assert not write.called
+    client.patch_config("logging", {}, dry_run=False, if_match=leaf_tag)
+    assert write.calls.last.request.headers["If-Match"] == root_tag
 
 
 @pytest.mark.parametrize("config", [{}, {"parent": {}}])
@@ -154,6 +171,24 @@ def test_ignores_environment_proxies(monkeypatch):
         patch.setattr(httpx, "Client", create)
         CaddyAdminClient("http://caddy.test").close()
     assert seen["trust_env"] is False
+
+
+def test_unix_admin_socket_uses_http_transport(monkeypatch):
+    def transport(*, uds):
+        assert uds == "/run/caddy/admin.sock"
+
+        def respond(request):
+            assert str(request.url) == "http://localhost/config/"
+            return httpx.Response(200, json={"apps": {}})
+
+        return httpx.MockTransport(respond)
+
+    monkeypatch.setattr(httpx, "HTTPTransport", transport)
+    client = CaddyAdminClient("unix//run/caddy/admin.sock")
+    try:
+        assert client.get_config()["config"] == {"apps": {}}
+    finally:
+        client.close()
 
 
 def test_inventory_includes_nested_response_route_hosts():
@@ -388,6 +423,8 @@ def test_bulk_append_checks_target_and_guards_apply():
 ])
 def test_mutation_transport_failure_reports_outcome(monkeypatch, error, message):
     def fail(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={}, headers={"ETag": '"/config/ revision"'})
         assert request.method == "POST"
         raise error("timed out", request=request)
 
@@ -397,6 +434,36 @@ def test_mutation_transport_failure_reports_outcome(monkeypatch, error, message)
         monkeypatch.setattr(client, "_http", transport)
         with pytest.raises(CaddyAPIError, match=message):
             client.patch_config("routes", {}, method="POST", dry_run=False)
+
+
+@pytest.mark.parametrize("response", [
+    {"content": b"x" * 129},
+    {"content": b"x", "headers": {"Content-Encoding": "gzip"}},
+    {"content": b"<html>"},
+    {"json": {"unexpected": True}},
+])
+@respx.mock
+def test_unusable_successful_mutation_response_is_ambiguous(monkeypatch, response):
+    monkeypatch.setattr("caddy_mcp.client.MAX_RESPONSE_BYTES", 128)
+    respx.post("http://caddy.test/load").respond(200, **response)
+    with pytest.raises(CaddyAPIError, match="Outcome unknown; re-read config") as exc:
+        CaddyAdminClient("http://caddy.test").load_config({}, dry_run=False, allow_admin_change=True)
+    assert exc.value.outcome_unknown
+    assert exc.value.status_code == 200
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@respx.mock
+def test_patch_rejects_excessive_resulting_depth(dry_run):
+    tag = '"/config/ revision"'
+    respx.get("http://caddy.test/config/").respond(json={}, headers={"ETag": tag})
+    value = {}
+    for _ in range(62):
+        value = {"child": value}
+    route = respx.put("http://caddy.test/config/a/b/c").respond(200)
+    with pytest.raises(ValueError, match="nesting limit"):
+        CaddyAdminClient("http://caddy.test").patch_config("a/b/c", value, method="PUT", dry_run=dry_run)
+    assert not route.called
 
 
 def test_fleet_truncates_and_detects_drift_even_when_reports_are_skipped():

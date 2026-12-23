@@ -15,12 +15,13 @@ RULES = {
     "CADDY001": "The admin endpoint listens on all interfaces.",
     "CADDY002": "A reverse proxy disables upstream TLS certificate verification.",
     "CADDY003": "A file server enables directory browsing.",
-    "CADDY004": "An HTTP server trusts all proxies for an IP family.",
+    "CADDY004": "An HTTP server or reverse proxy trusts all proxies for an IP family.",
     "CADDY005": "The plaintext admin listener binds a non-loopback address.",
     "CADDY006": "An internal issuer is configured for a public-looking DNS name.",
     "CADDY007": "An HTTPS server has no detected Strict-Transport-Security header.",
     "CADDY008": "A reverse proxy uses plaintext HTTP to a globally routable IP address.",
     "CADDY009": "A file server does not hide dotfiles with a basename glob.",
+    "CADDY010": "A response header handler combines a wildcard CORS origin with credentials.",
 }
 
 
@@ -37,19 +38,6 @@ def _objects(value: object) -> Iterator[dict]:
                 break
         else:
             pending.pop()
-
-
-def _wildcard_listener(listen: str) -> bool:
-    network, _, address = listen.rpartition("/")
-    host, separator, _ = address.rpartition(":")
-    if network not in {"", "tcp", "tcp4", "tcp6"} or not separator:
-        return False
-    if not host:
-        return True
-    try:
-        return ip_address(host.removeprefix("[").removesuffix("]")).is_unspecified
-    except ValueError:
-        return False
 
 
 def _all_addresses(value: object) -> bool:
@@ -97,6 +85,24 @@ def _has_hsts(node: dict) -> bool:
     return False
 
 
+def _wildcard_credentialed_cors(node: dict) -> bool:
+    response = node.get("response")
+    if node.get("handler") != "headers" or not isinstance(response, dict):
+        return False
+    headers: dict[str, set[str]] = {}
+    for action in ("set", "add"):
+        fields = response.get(action)
+        if isinstance(fields, dict):
+            for name, values in fields.items():
+                if isinstance(values, list):
+                    headers.setdefault(name.casefold(), set()).update(
+                        value.strip() for value in values if isinstance(value, str)
+                    )
+    return "*" in headers.get("access-control-allow-origin", ()) and "true" in headers.get(
+        "access-control-allow-credentials", (),
+    )
+
+
 def policy_findings(value: object) -> list[dict[str, str]]:
     """Scan a complete config for advisory policy findings."""
     config = value if isinstance(value, dict) else {}
@@ -104,14 +110,20 @@ def policy_findings(value: object) -> list[dict[str, str]]:
     found = set()
     if isinstance(admin, dict) and admin.get("disabled") is not True:
         listen = admin.get("listen")
-        if isinstance(listen, str):
-            network, _, address = listen.rpartition("/")
-            host, separator, _ = address.rpartition(":")
-            ip = _ip(host)
-            if _wildcard_listener(listen):
-                found.add("CADDY001")
-            elif network in {"", "tcp", "tcp4", "tcp6"} and separator and host.lower().rstrip(".") != "localhost":
-                if ip is None or not ip.is_loopback:
+        if isinstance(listen, str) and listen:
+            network, slash, address = listen.partition("/")
+            if not slash:
+                network, address = "", network
+            if network.strip().lower() in {"", "tcp", "tcp4", "tcp6"}:
+                host = address
+                if address.startswith("["):
+                    host = address.partition("]")[0].removeprefix("[")
+                elif address.count(":") == 1:
+                    host = address.partition(":")[0]
+                ip = _ip(host)
+                if not host or (ip is not None and ip.is_unspecified):
+                    found.add("CADDY001")
+                elif host.lower().rstrip(".") != "localhost" and (ip is None or not ip.is_loopback):
                     found.add("CADDY005")
     apps = config.get("apps")
     if isinstance(apps, dict):
@@ -158,9 +170,13 @@ def policy_findings(value: object) -> list[dict[str, str]]:
                 found.add("CADDY009")
         proxies = node.get("trusted_proxies")
         if isinstance(proxies, dict) and proxies.get("source") == "static":
-            ranges = proxies.get("ranges")
-            if isinstance(ranges, list) and any(map(_all_addresses, ranges)):
-                found.add("CADDY004")
+            proxies = proxies.get("ranges")
+        elif node.get("handler") != "reverse_proxy":
+            proxies = None
+        if isinstance(proxies, list) and any(map(_all_addresses, proxies)):
+            found.add("CADDY004")
+        if _wildcard_credentialed_cors(node):
+            found.add("CADDY010")
     return [{"rule_id": rule, "message": message} for rule, message in RULES.items() if rule in found]
 
 
@@ -179,7 +195,9 @@ def main() -> None:
         if len(data) > MAX_CONFIG_BYTES:
             raise ValueError("Config exceeds the 1 MiB input limit")
         if args.caddyfile_stdin:
-            adapted = adapt_caddyfile(data.decode("utf-8"))
+            adapted = adapt_caddyfile(data.decode("utf-8"), strict_imports=True)
+            if adapted.get("unmatched_import"):
+                parser.error("Caddyfile import glob matched no files. Supply a standalone Caddyfile.")
             if not adapted["ok"]:
                 parser.error("Caddyfile adaptation failed")
             config = adapted["config"]

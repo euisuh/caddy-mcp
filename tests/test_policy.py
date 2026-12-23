@@ -51,8 +51,13 @@ def test_policy_clean_and_invalid_config(tmp_path, monkeypatch, capsys):
     ("tcp6/[0:0:0:0:0:0:0:0]:2019", True),
     ("[::0]:2019", True),
     ("0.0.0.0:2019", True),
+    ("0.0.0.0", True),
+    ("tcp6/[::]", True),
+    ("::", True),
+    ("tcp/", True),
     ("[::1]:2019", False),
     ("localhost:2019", False),
+    ("localhost", False),
     ("unix/:2019", False),
 ])
 def test_admin_wildcard_address_variants(listen, flagged):
@@ -69,6 +74,16 @@ def test_plaintext_admin_listener(admin, flagged):
     assert ("CADDY005" in [item["rule_id"] for item in policy_findings({"admin": admin})]) is flagged
 
 
+@pytest.mark.parametrize(("proxies", "flagged"), [
+    (["0.0.0.0/0"], True),
+    ({"source": "static", "ranges": ["::/0"]}, True),
+    (["192.0.2.0/24"], False),
+])
+def test_reverse_proxy_trusted_proxies(proxies, flagged):
+    config = {"apps": {"route": {"handler": "reverse_proxy", "trusted_proxies": proxies}}}
+    assert ("CADDY004" in {item["rule_id"] for item in policy_findings(config)}) is flagged
+
+
 @pytest.mark.parametrize(("caddyfile", "expected"), [
     (
         "example.com {\n tls internal\n reverse_proxy 1.1.1.1:80\n file_server\n}",
@@ -82,6 +97,16 @@ def test_plaintext_admin_listener(admin, flagged):
     (
         "localhost {\n tls internal\n header Strict-Transport-Security max-age=3600\n"
         " reverse_proxy 192.168.1.1:80\n}",
+        [],
+    ),
+    (
+        ":8080 {\n header {\n Access-Control-Allow-Origin *\n"
+        " +Access-Control-Allow-Credentials true\n }\n respond ok\n}",
+        ["CADDY010"],
+    ),
+    (
+        ":8080 {\n header Access-Control-Allow-Origin https://example.test\n"
+        " header Access-Control-Allow-Credentials true\n respond ok\n}",
         [],
     ),
 ])
@@ -100,3 +125,18 @@ def test_caddyfile_input_emits_sarif_for_source(caddyfile, expected):
     assert [finding["ruleId"] for finding in findings] == expected
     for finding in findings:
         assert finding["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "conf/Caddy%20file"
+
+
+def test_caddyfile_scan_rejects_unmatched_import():
+    import shutil
+    import subprocess
+
+    if shutil.which("caddy") is None:
+        pytest.skip("Caddy is required for Caddyfile adaptation")
+    result = subprocess.run(
+        [sys.executable, "-m", "caddy_mcp.policy", "--caddyfile-stdin", "Caddyfile"],
+        input="import missing/*.caddy\n:8080 {\n respond ok\n}\n",
+        text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == 2
+    assert result.stdout == "" and "import glob matched no files" in result.stderr

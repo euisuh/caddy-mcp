@@ -55,6 +55,8 @@ def admin_url(monkeypatch):
     monkeypatch.setenv("CADDY_ADMIN_URL", BASE)
     monkeypatch.delenv("CADDY_READ_ONLY", raising=False)
     monkeypatch.setenv("CADDY_ENABLE_LOCAL_VALIDATION", "1")
+    monkeypatch.setenv("CADDY_ALLOW_STOP", "1")
+    monkeypatch.delenv("CADDY_EXPOSE_SECRETS", raising=False)
 
 
 async def call(name, args=None):
@@ -95,6 +97,43 @@ async def test_get_config_tool_surfaces_redacted_error():
     with pytest.raises(ToolError) as exc:
         await call("get_config")
     assert "500" in str(exc.value) and "secret" not in str(exc.value)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_live_credentials_are_redacted_across_mcp_outputs(monkeypatch):
+    pem = "-----BEGIN PRIVATE KEY-----\nfixture-only\n-----END PRIVATE KEY-----"
+    token = "fixture-cloudflare-credential"
+    config = {
+        "apps": {"tls": {
+            "certificates": {"load_pem": [{"key": pem}]},
+            "automation": {"provider": {"name": "cloudflare", "api_token": token}},
+        }},
+    }
+    token_path = "apps/tls/automation/provider/api_token"
+    tag = '"/config/ revision"'
+    respx.get(f"{BASE}/config/").respond(json=config, headers={"ETag": tag})
+    respx.get(f"{BASE}/config/{token_path}").respond(json=token)
+    root = await call("get_config")
+    child = await call("get_config", {"path": token_path})
+    assert child["config"] == root["config"]["apps"]["tls"]["automation"]["provider"]["api_token"]
+    async with Client(build_server()) as client:
+        resource = await client.read_resource("caddy://config")
+    preview = await call("patch_config", {"path": token_path, "value": "replacement"})
+    diff = await call("diff_config", {"config": {"apps": {"tls": {"certificates": {"load_pem": [{"key": "next"}]}}}}})
+    for output in (root, resource, preview, diff):
+        assert "[REDACTED:" in str(output)
+        assert pem not in str(output) and "fixture-only" not in str(output) and token not in str(output)
+    assert preview["before"] == child["config"]
+    for tool, args in (
+        ("load_config", {"config": root["config"]}),
+        ("patch_config", {"path": token_path, "value": child["config"]}),
+    ):
+        with pytest.raises(ToolError, match="redaction marker"):
+            await call(tool, {**args, "dry_run": False, "if_match": tag})
+    assert all(request.request.method == "GET" for request in respx.calls)
+    monkeypatch.setenv("CADDY_EXPOSE_SECRETS", "1")
+    assert (await call("get_config"))["config"] == config
 
 
 @pytest.mark.asyncio
@@ -184,6 +223,13 @@ async def test_stop_caddy_tool_dry_run_then_apply():
     assert (await call("stop_caddy"))["dry_run"] is True and not route.called
     await call("stop_caddy", {"dry_run": False})
     assert route.called
+
+
+@pytest.mark.asyncio
+async def test_stop_tool_is_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("CADDY_ALLOW_STOP")
+    async with Client(build_server()) as client:
+        assert "stop_caddy" not in {tool.name for tool in await client.list_tools()}
 
 
 @pytest.mark.asyncio
@@ -368,9 +414,11 @@ async def test_fleet_drift_proposes_offline_remediation_in_read_only_mode(monkey
 @respx.mock
 async def test_etag_requirement_can_be_disabled(monkeypatch):
     monkeypatch.setenv("CADDY_REQUIRE_ETAG", "off")
+    tag = '"/config/ checked"'
+    respx.get(f"{BASE}/config/").respond(json={"logging": {}}, headers={"ETag": tag})
     route = respx.patch(f"{BASE}/config/logging").respond(200)
     await call("patch_config", {"path": "logging", "value": {}, "dry_run": False})
-    assert "If-Match" not in route.calls.last.request.headers
+    assert route.calls.last.request.headers["If-Match"] == tag
 
 
 @pytest.mark.asyncio
