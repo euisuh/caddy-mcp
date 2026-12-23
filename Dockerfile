@@ -1,9 +1,12 @@
 FROM caddy:2.11.4 AS caddy
+# Copy only the executable bytes so Caddy can run with --cap-drop ALL.
+RUN install -m 0755 /usr/bin/caddy /tmp/caddy
+
 FROM python:3.12-slim
 
 WORKDIR /app
 RUN groupadd -r caddymcp && useradd -r -g caddymcp caddymcp
-COPY --from=caddy /usr/bin/caddy /usr/local/bin/caddy
+COPY --from=caddy /tmp/caddy /usr/local/bin/caddy
 COPY requirements-container.txt ./
 RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements-container.txt
 COPY pyproject.toml README.md LICENSE ./
