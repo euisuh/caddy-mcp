@@ -10,8 +10,12 @@ caddy-policy-scan caddy.json > caddy.sarif
 | --- | --- |
 | `CADDY001` | Enabled admin listener explicitly binds all interfaces, for example `:2019`. |
 | `CADDY002` | A reverse proxy under `apps` sets `transport.tls.insecure_skip_verify` to true. |
+| `CADDY003` | A file server enables directory browsing with a `browse` object. |
+| `CADDY004` | Static trusted proxies include `0.0.0.0/0` or `::/0`. |
 
-The scan emits one file-level SARIF 2.1.0 result per triggered rule. It checks explicit JSON settings offline without provisioning modules or contacting Caddy. A successful scan exits 0. Add `--fail-on-findings` for exit 1 when either rule triggers. Input errors exit 2.
+The scan emits one file-level SARIF 2.1.0 result per triggered rule. It checks explicit JSON settings offline without provisioning modules or contacting Caddy. A successful scan exits 0. Add `--fail-on-findings` for exit 1 when any rule triggers. Input errors exit 2.
+
+The MCP `lint_config` tool returns the same findings as `{rule_id, message}` objects. Load previews scan the complete candidate. Patch previews scan the submitted subtree. Findings are advisory and do not block applies.
 
 In a GitHub Actions job with the checkout and package already installed, add the following steps and grant the job `security-events: write`. Use a repository-relative input path so GitHub can attach alerts to the source file.
 

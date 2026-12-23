@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Iterator
 from urllib.parse import quote
@@ -11,6 +12,8 @@ from caddy_mcp.validation import MAX_CONFIG_BYTES, bounded_json, validate_json_o
 RULES = {
     "CADDY001": "The admin endpoint listens on all interfaces.",
     "CADDY002": "A reverse proxy disables upstream TLS certificate verification.",
+    "CADDY003": "A file server enables directory browsing.",
+    "CADDY004": "An HTTP server trusts all proxies for an IP family.",
 }
 
 
@@ -24,22 +27,43 @@ def _objects(value: object) -> Iterator[dict]:
             yield from _objects(child)
 
 
-def _rules(config: dict) -> Iterator[str]:
-    admin = config.get("admin")
+def _wildcard_listener(listen: str) -> bool:
+    network, _, address = listen.rpartition("/")
+    host, separator, _ = address.rpartition(":")
+    if network not in {"", "tcp", "tcp4", "tcp6"} or not separator:
+        return False
+    if not host:
+        return True
+    try:
+        return ip_address(host.removeprefix("[").removesuffix("]")).is_unspecified
+    except ValueError:
+        return False
+
+
+def policy_findings(value: object, *, path: str = "") -> list[dict[str, str]]:
+    """Scan a config or a patch value for advisory policy findings."""
+    config = value if not path and isinstance(value, dict) else {}
+    admin = value if path == "admin" else config.get("admin")
+    found = set()
     if isinstance(admin, dict) and admin.get("disabled") is not True:
         listen = admin.get("listen")
-        if isinstance(listen, str):
-            network, _, address = listen.rpartition("/")
-            host, separator, _ = address.rpartition(":")
-            if network in {"", "tcp", "tcp4", "tcp6"} and separator and host in {"", "0.0.0.0", "[::]"}:
-                yield "CADDY001"
-    for node in _objects(config.get("apps")):
+        if isinstance(listen, str) and _wildcard_listener(listen):
+            found.add("CADDY001")
+    apps = value if path == "apps" or path.startswith("apps/") else config.get("apps")
+    for node in _objects(apps):
         if node.get("handler") == "reverse_proxy":
             transport = node.get("transport")
             tls = transport.get("tls") if isinstance(transport, dict) else None
             if isinstance(tls, dict) and tls.get("insecure_skip_verify") is True:
-                yield "CADDY002"
-                break
+                found.add("CADDY002")
+        if node.get("handler") == "file_server" and isinstance(node.get("browse"), dict):
+            found.add("CADDY003")
+        proxies = node.get("trusted_proxies")
+        if isinstance(proxies, dict) and proxies.get("source") == "static":
+            ranges = proxies.get("ranges")
+            if isinstance(ranges, list) and any(item in ("0.0.0.0/0", "::/0") for item in ranges):
+                found.add("CADDY004")
+    return [{"rule_id": rule, "message": message} for rule, message in RULES.items() if rule in found]
 
 
 def main() -> None:
@@ -62,10 +86,10 @@ def main() -> None:
     uri = args.config.as_uri() if args.config.is_absolute() else quote(args.config.as_posix())
     results = [
         {
-            "ruleId": rule, "level": "warning", "message": {"text": RULES[rule]},
+            "ruleId": finding["rule_id"], "level": "warning", "message": {"text": finding["message"]},
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
         }
-        for rule in _rules(config)
+        for finding in policy_findings(config)
     ]
     driver = {
         "name": "caddy-policy-scan",

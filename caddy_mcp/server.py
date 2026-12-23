@@ -12,6 +12,9 @@ from starlette.middleware import Middleware
 from caddy_mcp.auth import AllowedHostsMiddleware, BearerTokenAuthMiddleware, HealthCheckMiddleware
 from caddy_mcp.caddyfile import adapt_caddyfile, local_validation_enabled, validate_caddyfile
 from caddy_mcp.client import CaddyAdminClient, CaddyAPIError, ConfigMethod, diff_fleet
+from caddy_mcp.http import RequestBodyLimitMiddleware
+from caddy_mcp.policy import policy_findings
+from caddy_mcp.validation import bounded_json
 
 
 def _boolean_setting(name: str, default: bool = False) -> bool:
@@ -42,6 +45,7 @@ def get_sse_middleware(port: int = 8000) -> list[Middleware]:
     token = os.environ.get("MCP_BEARER_TOKEN")
     if token:
         middleware.append(Middleware(BearerTokenAuthMiddleware, token=token))
+    middleware.append(Middleware(RequestBodyLimitMiddleware))
     return middleware
 
 
@@ -59,6 +63,12 @@ def build_server() -> FastMCP:
             client.close()
 
     mcp = FastMCP("caddy-mcp", lifespan=lifespan)
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def lint_config(config: dict) -> list[dict[str, str]]:
+        """Scan candidate Caddy JSON for advisory policy findings without contacting Caddy."""
+        bounded_json(config)
+        return policy_findings(config)
 
     @mcp.tool(annotations={"readOnlyHint": True})
     def get_config(path: str = "") -> Any:

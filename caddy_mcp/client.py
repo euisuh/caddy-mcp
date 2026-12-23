@@ -8,6 +8,7 @@ from urllib.parse import unquote
 import httpx
 
 from caddy_mcp.caddyfile import local_validation_enabled, validate_json_config
+from caddy_mcp.policy import policy_findings
 from caddy_mcp.validation import (
     MAX_PREVIEW_BYTES,
     bounded_json,
@@ -133,6 +134,7 @@ class CaddyAdminClient:
             result = {
                 "dry_run": True, "method": "POST", "path": path, "config": config,
                 "etag": etag, "validation": validation, "warnings": warnings,
+                "policy_findings": policy_findings(config),
                 "changes": {
                     "added": sorted(config.keys() - before.keys()),
                     "removed": sorted(before.keys() - config.keys()),
@@ -239,6 +241,7 @@ class CaddyAdminClient:
             result = {
                 "dry_run": True, "method": method, "path": api_path, "value": value,
                 "before": before, "after": after, "etag": (snapshot or current)["etag"], "warnings": warnings,
+                "policy_findings": [] if method == "DELETE" else policy_findings(value, path=unquote(clean)),
             }
             bounded_json(result, limit=MAX_PREVIEW_BYTES)
             return result
@@ -327,9 +330,16 @@ def _walk_handlers(
         del hosts[host]
 
 
-def _config_diff(before: dict, after: dict) -> dict[str, Any]:
-    operations = list(islice(_diff(before, after), 201))
-    return {"patch": operations[:200], "truncated": len(operations) > 200}
+def _config_diff(before: dict, after: dict, *, limit: int = MAX_PREVIEW_BYTES) -> dict[str, Any]:
+    operations = []
+    remaining = limit - len('{"patch": [], "truncated": false}')
+    for index, operation in enumerate(islice(_diff(before, after), 201)):
+        if index == 200:
+            return {"patch": operations, "truncated": True}
+        remaining -= 2 if operations else 0
+        remaining -= len(bounded_json(operation, limit=remaining).encode("utf-8"))
+        operations.append(operation)
+    return {"patch": operations, "truncated": False}
 
 
 def diff_fleet(desired: dict, snapshots: dict[str, dict]) -> dict[str, Any]:
@@ -337,7 +347,12 @@ def diff_fleet(desired: dict, snapshots: dict[str, dict]) -> dict[str, Any]:
     if not 1 <= len(snapshots) <= 16:
         raise ValueError("Provide 1 to 16 instance snapshots")
     bounded_json({"desired": desired, "snapshots": snapshots})
-    instances = {name: _config_diff(config, desired) for name, config in sorted(snapshots.items())}
+    instances = {}
+    remaining = MAX_PREVIEW_BYTES
+    for name, config in sorted(snapshots.items()):
+        report = _config_diff(config, desired, limit=remaining)
+        remaining -= len(bounded_json({name: report}, limit=remaining).encode("utf-8"))
+        instances[name] = report
     result = {"instances": instances, "drifted": [name for name, report in instances.items() if report["patch"]]}
     bounded_json(result, limit=MAX_PREVIEW_BYTES)
     return result

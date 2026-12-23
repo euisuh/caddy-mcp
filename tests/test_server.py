@@ -14,6 +14,7 @@ ALL_TOOLS = {
     "get_config",
     "diff_config",
     "diff_fleet",
+    "lint_config",
     "doctor",
     "list_reverse_proxy_upstreams",
     "get_upstream_health",
@@ -266,6 +267,67 @@ async def test_http_rejects_untrusted_host_or_origin(monkeypatch):
             {"Origin": "http://localhost:8000/mcp"},
         ):
             assert (await client.post("/mcp", headers=headers, json={})).status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("transport", "path"), [("http", "/mcp"), ("sse", "/messages/")])
+async def test_http_rejects_oversized_declared_and_chunked_bodies(monkeypatch, transport, path):
+    from caddy_mcp.server import get_sse_middleware
+
+    monkeypatch.delenv("MCP_BEARER_TOKEN", raising=False)
+    monkeypatch.setattr("caddy_mcp.http.MAX_REQUEST_BYTES", 8)
+    app = build_server().http_app(transport=transport, middleware=get_sse_middleware())
+
+    async def chunks():
+        yield b"1234"
+        yield b"56789"
+        pytest.fail("Middleware read past the limit")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8000") as client:
+        assert (await client.post(path, headers={"Content-Length": "9"}, content=chunks())).status_code == 413
+        assert (await client.post(path, content=chunks())).status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_request_limit_replays_body_at_limit(monkeypatch):
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from caddy_mcp.http import RequestBodyLimitMiddleware
+
+    monkeypatch.setattr("caddy_mcp.http.MAX_REQUEST_BYTES", 8)
+
+    async def echo(scope, receive, send):
+        body = await Request(scope, receive).body()
+        await Response(body)(scope, receive, send)
+
+    async def chunks():
+        yield b"1234"
+        yield b"5678"
+
+    app = RequestBodyLimitMiddleware(echo)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        result = await client.post("/", content=chunks())
+    assert result.status_code == 200 and result.content == b"12345678"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_lint_config_and_previews_share_policy_findings():
+    server = {
+        "trusted_proxies": {"source": "static", "ranges": ["::/0"]},
+        "routes": [{"handle": [{"handler": "file_server", "browse": {}}]}],
+    }
+    path = "apps/http/servers/demo"
+    config = {"apps": {"http": {"servers": {"demo": server}}}}
+    findings = await call("lint_config", {"config": config})
+    assert [finding["rule_id"] for finding in findings] == ["CADDY003", "CADDY004"]
+    assert not respx.calls
+    respx.get(f"{BASE}/config/").respond(json={})
+    respx.get(f"{BASE}/config/{path}").respond(json={})
+    with patch("caddy_mcp.client.validate_json_config", return_value={"valid": True}):
+        assert (await call("load_config", {"config": config}))["policy_findings"] == findings
+    assert (await call("patch_config", {"path": path, "value": server}))["policy_findings"] == findings
 
 
 def test_read_only_accepts_on_and_rejects_typos(monkeypatch):

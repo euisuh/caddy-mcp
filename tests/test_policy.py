@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from caddy_mcp.policy import main
+from caddy_mcp.policy import main, policy_findings
 
 
 @pytest.mark.parametrize("strict", [False, True])
@@ -45,3 +45,15 @@ def test_policy_clean_and_invalid_config(tmp_path, monkeypatch, capsys):
     assert exc.value.code == 2
     output = capsys.readouterr()
     assert output.out == "" and "must be a JSON object" in output.err
+
+
+@pytest.mark.parametrize(("listen", "flagged"), [
+    ("tcp6/[0:0:0:0:0:0:0:0]:2019", True),
+    ("[::0]:2019", True),
+    ("0.0.0.0:2019", True),
+    ("[::1]:2019", False),
+    ("localhost:2019", False),
+    ("unix/:2019", False),
+])
+def test_admin_wildcard_address_variants(listen, flagged):
+    assert bool(policy_findings({"admin": {"listen": listen}})) is flagged

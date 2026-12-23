@@ -261,6 +261,34 @@ def test_diff_config_reports_nested_paths_and_cap():
     assert len(limited["patch"]) == 200 and limited["truncated"]
 
 
+@respx.mock
+def test_diff_config_bounds_repeated_pointer_prefixes(monkeypatch):
+    from caddy_mcp import client as client_module
+
+    prefix = "é~/" * 30_000
+    before = {prefix: [False] * 200}
+    after = {prefix: [True] * 200}
+    respx.get("http://caddy.test/config/").respond(json=before)
+    original = client_module._diff
+    generated = 0
+
+    def track(before, after, path=""):
+        nonlocal generated
+        for operation in original(before, after, path):
+            if not path:
+                generated += 1
+            yield operation
+
+    monkeypatch.setattr(client_module, "_diff", track)
+    client = CaddyAdminClient("http://caddy.test")
+    try:
+        with pytest.raises(ValueError, match="size limit"):
+            client.diff_config(after)
+        assert 0 < generated < 30
+    finally:
+        client.close()
+
+
 def test_rejects_unrelated_etag_scope():
     with pytest.raises(ValueError, match="cover the target"):
         CaddyAdminClient("http://caddy.test").patch_config(
