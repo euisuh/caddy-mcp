@@ -14,6 +14,7 @@ ALL_TOOLS = {
     "get_config",
     "diff_config",
     "diff_fleet",
+    "lint_config",
     "doctor",
     "list_reverse_proxy_upstreams",
     "get_upstream_health",
@@ -54,6 +55,8 @@ def admin_url(monkeypatch):
     monkeypatch.setenv("CADDY_ADMIN_URL", BASE)
     monkeypatch.delenv("CADDY_READ_ONLY", raising=False)
     monkeypatch.setenv("CADDY_ENABLE_LOCAL_VALIDATION", "1")
+    monkeypatch.setenv("CADDY_ALLOW_STOP", "1")
+    monkeypatch.delenv("CADDY_EXPOSE_SECRETS", raising=False)
 
 
 async def call(name, args=None):
@@ -76,7 +79,7 @@ async def test_tool_registry():
 async def test_read_only_hides_mutating_tools(monkeypatch):
     monkeypatch.setenv("CADDY_READ_ONLY", "1")
     async with Client(build_server()) as client:
-        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING - PROVISIONING
+        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING - PROVISIONING - {"adapt_caddyfile_text"}
 
 
 @pytest.mark.asyncio
@@ -94,6 +97,43 @@ async def test_get_config_tool_surfaces_redacted_error():
     with pytest.raises(ToolError) as exc:
         await call("get_config")
     assert "500" in str(exc.value) and "secret" not in str(exc.value)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_live_credentials_are_redacted_across_mcp_outputs(monkeypatch):
+    pem = "-----BEGIN PRIVATE KEY-----\nfixture-only\n-----END PRIVATE KEY-----"
+    token = "fixture-cloudflare-credential"
+    config = {
+        "apps": {"tls": {
+            "certificates": {"load_pem": [{"key": pem}]},
+            "automation": {"provider": {"name": "cloudflare", "api_token": token}},
+        }},
+    }
+    token_path = "apps/tls/automation/provider/api_token"
+    tag = '"/config/ revision"'
+    respx.get(f"{BASE}/config/").respond(json=config, headers={"ETag": tag})
+    respx.get(f"{BASE}/config/{token_path}").respond(json=token)
+    root = await call("get_config")
+    child = await call("get_config", {"path": token_path})
+    assert child["config"] == root["config"]["apps"]["tls"]["automation"]["provider"]["api_token"]
+    async with Client(build_server()) as client:
+        resource = await client.read_resource("caddy://config")
+    preview = await call("patch_config", {"path": token_path, "value": "replacement"})
+    diff = await call("diff_config", {"config": {"apps": {"tls": {"certificates": {"load_pem": [{"key": "next"}]}}}}})
+    for output in (root, resource, preview, diff):
+        assert "[REDACTED:" in str(output)
+        assert pem not in str(output) and "fixture-only" not in str(output) and token not in str(output)
+    assert preview["before"] == child["config"]
+    for tool, args in (
+        ("load_config", {"config": root["config"]}),
+        ("patch_config", {"path": token_path, "value": child["config"]}),
+    ):
+        with pytest.raises(ToolError, match="redaction marker"):
+            await call(tool, {**args, "dry_run": False, "if_match": tag})
+    assert all(request.request.method == "GET" for request in respx.calls)
+    monkeypatch.setenv("CADDY_EXPOSE_SECRETS", "1")
+    assert (await call("get_config"))["config"] == config
 
 
 @pytest.mark.asyncio
@@ -129,6 +169,24 @@ async def test_validate_caddyfile_text_tool():
 
 
 @pytest.mark.asyncio
+@respx.mock
+async def test_validation_diagnostics_are_redacted():
+    respx.get(f"{BASE}/config/").respond(json={})
+    done = type("C", (), {
+        "returncode": 1, "stdout": "fixture stdout",
+        "stderr": 'invalid Bearer fixture {"password": "fixture \\"quoted\\" value"}',
+    })()
+    with patch("caddy_mcp.caddyfile._run_caddy", return_value=done):
+        results = [
+            await call("validate_caddyfile_text", {"caddyfile": "nope {"}),
+            (await call("load_config", {"config": {}}))["validation"],
+        ]
+    for result in results:
+        assert "stdout" not in result
+        assert result["stderr"] == 'invalid [REDACTED] {"password": [REDACTED]}'
+
+
+@pytest.mark.asyncio
 async def test_adapt_caddyfile_text_tool_dry_run_and_real():
     assert (await call("adapt_caddyfile_text", {"caddyfile": "x", "dry_run": True}))["dry_run"] is True
     done = type("C", (), {"returncode": 0, "stdout": json.dumps({"apps": {}}), "stderr": ""})()
@@ -159,9 +217,10 @@ async def test_load_config_tool_dry_run_then_apply():
 async def test_patch_config_tool_dry_run_then_apply():
     route = respx.patch(f"{BASE}/config/apps/http/servers/srv0/listen").mock(return_value=httpx.Response(200))
     args = {"path": "/config/apps/http/servers/srv0/listen", "value": [":8443"]}
-    tag = '"/config/apps/http/servers/srv0/listen revision"'
-    respx.get(f"{BASE}/config/apps/http/servers/srv0/listen").mock(
-        return_value=httpx.Response(200, json=[":443"], headers={"ETag": tag}),
+    tag = '"/config/ revision"'
+    respx.get(f"{BASE}/config/").respond(
+        json={"apps": {"http": {"servers": {"srv0": {"listen": [":443"]}}}}},
+        headers={"ETag": tag},
     )
     preview = await call("patch_config", args)
     assert preview["before"] == [":443"] and preview["after"] == [":8443"]
@@ -182,6 +241,13 @@ async def test_stop_caddy_tool_dry_run_then_apply():
     assert (await call("stop_caddy"))["dry_run"] is True and not route.called
     await call("stop_caddy", {"dry_run": False})
     assert route.called
+
+
+@pytest.mark.asyncio
+async def test_stop_tool_is_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("CADDY_ALLOW_STOP")
+    async with Client(build_server()) as client:
+        assert "stop_caddy" not in {tool.name for tool in await client.list_tools()}
 
 
 @pytest.mark.asyncio
@@ -268,6 +334,66 @@ async def test_http_rejects_untrusted_host_or_origin(monkeypatch):
             assert (await client.post("/mcp", headers=headers, json={})).status_code == 403
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("transport", "path"), [("http", "/mcp"), ("sse", "/messages/")])
+async def test_http_rejects_oversized_declared_and_chunked_bodies(monkeypatch, transport, path):
+    from caddy_mcp.server import get_sse_middleware
+
+    monkeypatch.delenv("MCP_BEARER_TOKEN", raising=False)
+    monkeypatch.setattr("caddy_mcp.http.MAX_REQUEST_BYTES", 8)
+    app = build_server().http_app(transport=transport, middleware=get_sse_middleware())
+
+    async def chunks():
+        yield b"1234"
+        yield b"56789"
+        pytest.fail("Middleware read past the limit")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8000") as client:
+        assert (await client.post(path, headers={"Content-Length": "9"}, content=chunks())).status_code == 413
+        assert (await client.post(path, content=chunks())).status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_request_limit_replays_body_at_limit(monkeypatch):
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from caddy_mcp.http import RequestBodyLimitMiddleware
+
+    monkeypatch.setattr("caddy_mcp.http.MAX_REQUEST_BYTES", 8)
+
+    async def echo(scope, receive, send):
+        body = await Request(scope, receive).body()
+        await Response(body)(scope, receive, send)
+
+    async def chunks():
+        yield b"1234"
+        yield b"5678"
+
+    app = RequestBodyLimitMiddleware(echo)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        result = await client.post("/", content=chunks())
+    assert result.status_code == 200 and result.content == b"12345678"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_lint_config_and_previews_share_policy_findings():
+    server = {
+        "trusted_proxies": {"source": "static", "ranges": ["::/0"]},
+        "routes": [{"handle": [{"handler": "file_server", "browse": {}}]}],
+    }
+    path = "apps/http/servers/demo"
+    config = {"apps": {"http": {"servers": {"demo": server}}}}
+    findings = await call("lint_config", {"config": config})
+    assert [finding["rule_id"] for finding in findings] == ["CADDY003", "CADDY004", "CADDY009"]
+    assert not respx.calls
+    respx.get(f"{BASE}/config/").respond(json={"apps": {"http": {"servers": {"demo": {}}}}})
+    with patch("caddy_mcp.client.validate_json_config", return_value={"valid": True}):
+        assert (await call("load_config", {"config": config}))["policy_findings"] == findings
+    assert (await call("patch_config", {"path": path, "value": server}))["policy_findings"] == findings
+
+
 def test_read_only_accepts_on_and_rejects_typos(monkeypatch):
     monkeypatch.setenv("CADDY_READ_ONLY", "invalid")
     with pytest.raises(ValueError, match="CADDY_READ_ONLY"):
@@ -278,7 +404,7 @@ def test_read_only_accepts_on_and_rejects_typos(monkeypatch):
 async def test_read_only_on_hides_mutations(monkeypatch):
     monkeypatch.setenv("CADDY_READ_ONLY", "on")
     async with Client(build_server()) as client:
-        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING - PROVISIONING
+        assert {t.name for t in await client.list_tools()} == ALL_TOOLS - MUTATING - PROVISIONING - {"adapt_caddyfile_text"}
 
 
 @pytest.mark.asyncio
@@ -306,9 +432,11 @@ async def test_fleet_drift_proposes_offline_remediation_in_read_only_mode(monkey
 @respx.mock
 async def test_etag_requirement_can_be_disabled(monkeypatch):
     monkeypatch.setenv("CADDY_REQUIRE_ETAG", "off")
+    tag = '"/config/ checked"'
+    respx.get(f"{BASE}/config/").respond(json={"logging": {}}, headers={"ETag": tag})
     route = respx.patch(f"{BASE}/config/logging").respond(200)
     await call("patch_config", {"path": "logging", "value": {}, "dry_run": False})
-    assert "If-Match" not in route.calls.last.request.headers
+    assert route.calls.last.request.headers["If-Match"] == tag
 
 
 @pytest.mark.asyncio
@@ -323,3 +451,49 @@ async def test_diff_caddyfile_requires_opt_in_and_adapts(monkeypatch):
     with patch("caddy_mcp.server.adapt_caddyfile", return_value={"ok": True, "config": {"apps": {}}}):
         result = await call("diff_config", args)
     assert result["patch"] == [{"op": "add", "path": "/apps", "value": {}}]
+
+
+@pytest.mark.asyncio
+async def test_read_only_disables_caddyfile_diff_even_with_local_validation():
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("CADDY_READ_ONLY", "1")
+        with patch("caddy_mcp.server.adapt_caddyfile") as adapt:
+            with pytest.raises(ToolError, match="requires write mode"):
+                await call("diff_config", {"caddyfile_text": ":8080"})
+            adapt.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_slow_upload_times_out_and_releases_its_buffer(monkeypatch):
+    import asyncio
+
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from caddy_mcp.http import RequestBodyLimitMiddleware
+
+    monkeypatch.setattr("caddy_mcp.http.MAX_BUFFERED_REQUESTS", 1)
+    monkeypatch.setattr("caddy_mcp.http.BODY_READ_TIMEOUT", 0.1)
+    started = asyncio.Event()
+
+    async def echo(scope, receive, send):
+        await Response(await Request(scope, receive).body())(scope, receive, send)
+
+    async def slow_body():
+        yield b"first chunk"
+        started.set()
+        await asyncio.Event().wait()
+
+    app = RequestBodyLimitMiddleware(echo)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        slow = asyncio.create_task(client.post("/", content=slow_body()))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            assert (await client.post("/", content=b"second")).status_code == 503
+            assert (await asyncio.wait_for(slow, timeout=1)).status_code == 408
+            recovered = await client.post("/", content=b"third")
+            assert recovered.status_code == 200 and recovered.content == b"third"
+        finally:
+            if not slow.done():
+                slow.cancel()
+                await asyncio.gather(slow, return_exceptions=True)

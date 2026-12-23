@@ -2,7 +2,7 @@ import httpx
 import pytest
 import respx
 
-from caddy_mcp.client import CaddyAdminClient, CaddyAPIError
+from caddy_mcp.client import CaddyAdminClient, CaddyAPIError, diff_fleet
 
 
 @respx.mock
@@ -17,6 +17,24 @@ def test_get_config_fetches_subpath():
     respx.get("http://caddy.test/config/apps/http").mock(return_value=httpx.Response(200, json={"servers": {}}))
     client = CaddyAdminClient("http://caddy.test")
     assert client.get_config("/apps/http") == {"config": {"servers": {}}, "etag": None}
+
+
+@respx.mock
+def test_header_subpath_and_fleet_snapshot_use_the_same_marker():
+    url = "http://caddy.test/config/"
+    desired = {"headers": {"aUtHoRiZaTiOn": ["Bearer fixture"]}}
+    respx.get(url).respond(json=desired)
+    respx.get(url + "headers/aUtHoRiZaTiOn").respond(json=["Bearer fixture"])
+    client = CaddyAdminClient("http://caddy.test")
+    snapshot = client.get_config()["config"]
+    marker = snapshot["headers"]["aUtHoRiZaTiOn"]
+    assert marker.startswith("[REDACTED:")
+    assert client.get_config("headers/aUtHoRiZaTiOn")["config"] == marker
+    assert diff_fleet(desired, {"instance": snapshot})["drifted"] == []
+    with pytest.raises(ValueError, match="redaction marker"):
+        client.load_config(snapshot)
+    with pytest.raises(ValueError, match="redaction marker"):
+        client.patch_config("headers/aUtHoRiZaTiOn", marker)
 
 
 @respx.mock
@@ -92,6 +110,7 @@ def test_mutation_rejects_redirects_and_non_json_responses(status, body):
 
 @respx.mock
 def test_patch_serializes_null_and_sends_etag():
+    respx.get("http://caddy.test/config/").respond(json={"logging": {}}, headers={"ETag": '"/config/ revision"'})
     route = respx.patch("http://caddy.test/config/logging").mock(return_value=httpx.Response(200))
     client = CaddyAdminClient("http://caddy.test")
     client.patch_config("logging", None, dry_run=False, if_match='"/config/ revision"')
@@ -100,21 +119,34 @@ def test_patch_serializes_null_and_sends_etag():
     assert request.headers["If-Match"] == '"/config/ revision"'
 
 
-@pytest.mark.parametrize("response", [httpx.Response(404), httpx.Response(200, content=b"null")])
 @respx.mock
-def test_patch_preview_identifies_missing_path(response):
-    respx.get("http://caddy.test/config/logging").mock(return_value=response)
-    if response.is_success:
-        respx.get("http://caddy.test/config/").mock(return_value=httpx.Response(200, json={}))
-    with pytest.raises(CaddyAPIError, match="Path does not exist; use POST/PUT"):
-        CaddyAdminClient("http://caddy.test").patch_config("logging", {})
+def test_patch_checks_scoped_etag_then_guards_the_validated_root():
+    base = "http://caddy.test/config/"
+    root_tag = '"/config/ revision"'
+    leaf_tag = '"/config/logging leaf"'
+    respx.get(base).respond(json={"logging": {}}, headers={"ETag": root_tag})
+    respx.get(f"{base}logging").respond(json={}, headers={"ETag": leaf_tag})
+    write = respx.patch(f"{base}logging").respond(200)
+    client = CaddyAdminClient("http://caddy.test")
+    with pytest.raises(CaddyAPIError, match="412"):
+        client.patch_config("logging", {}, dry_run=False, if_match='"/config/logging stale"')
+    assert not write.called
+    client.patch_config("logging", {}, dry_run=False, if_match=leaf_tag)
+    assert write.calls.last.request.headers["If-Match"] == root_tag
+
+
+@pytest.mark.parametrize("config", [{}, {"parent": {}}])
+@respx.mock
+def test_patch_preview_identifies_missing_path(config):
+    respx.get("http://caddy.test/config/").respond(json=config)
+    with pytest.raises(CaddyAPIError, match="Path does not exist"):
+        CaddyAdminClient("http://caddy.test").patch_config("parent/logging", {})
 
 
 @respx.mock
 def test_preview_array_insert_and_delete():
-    url = "http://caddy.test/config/routes"
-    tag = '"/config/routes revision"'
-    respx.get(url).mock(return_value=httpx.Response(200, json=["old"], headers={"ETag": tag}))
+    tag = '"/config/ revision"'
+    respx.get("http://caddy.test/config/").respond(json={"routes": ["old"]}, headers={"ETag": tag})
     client = CaddyAdminClient("http://caddy.test")
     inserted = client.patch_config("routes/1", "new", method="PUT")
     deleted = client.patch_config("routes/0", None, method="DELETE")
@@ -126,11 +158,11 @@ def test_preview_array_insert_and_delete():
 
 
 @respx.mock
-def test_indexed_patch_preview_uses_one_outer_array_snapshot():
+def test_indexed_patch_preview_uses_one_root_snapshot():
     url = "http://caddy.test/config/routes"
-    tag = '"/config/routes revision"'
+    tag = '"/config/ revision"'
     node = {"handle": [{"upstreams": [{"dial": "app:3000"}]}]}
-    respx.get(url).respond(json=[node], headers={"ETag": tag})
+    respx.get("http://caddy.test/config/").respond(json={"routes": [node]}, headers={"ETag": tag})
     apply = respx.patch(f"{url}/%30/handle/0/upstreams/0/dial").respond(200)
     client = CaddyAdminClient("http://caddy.test")
     path = "routes/%30/handle/0/upstreams/0/dial"
@@ -157,6 +189,24 @@ def test_ignores_environment_proxies(monkeypatch):
         patch.setattr(httpx, "Client", create)
         CaddyAdminClient("http://caddy.test").close()
     assert seen["trust_env"] is False
+
+
+def test_unix_admin_socket_uses_http_transport(monkeypatch):
+    def transport(*, uds):
+        assert uds == "/run/caddy/admin.sock"
+
+        def respond(request):
+            assert str(request.url) == "http://localhost/config/"
+            return httpx.Response(200, json={"apps": {}})
+
+        return httpx.MockTransport(respond)
+
+    monkeypatch.setattr(httpx, "HTTPTransport", transport)
+    client = CaddyAdminClient("unix//run/caddy/admin.sock")
+    try:
+        assert client.get_config()["config"] == {"apps": {}}
+    finally:
+        client.close()
 
 
 def test_inventory_includes_nested_response_route_hosts():
@@ -189,9 +239,7 @@ def test_inventory_bounds_inherited_host_output(monkeypatch):
 
 @respx.mock
 def test_dict_preview_conflict_and_missing_delete():
-    respx.get("http://caddy.test/config/logging").respond(json={"existing": None})
-    respx.get("http://caddy.test/config/logging/existing").respond(content=b"null")
-    respx.get("http://caddy.test/config/logging/missing").respond(content=b"null")
+    respx.get("http://caddy.test/config/").respond(json={"logging": {"existing": None}})
     client = CaddyAdminClient("http://caddy.test")
     with pytest.raises(CaddyAPIError, match="409"):
         client.patch_config("logging/existing", {}, method="PUT")
@@ -261,6 +309,35 @@ def test_diff_config_reports_nested_paths_and_cap():
     assert len(limited["patch"]) == 200 and limited["truncated"]
 
 
+@respx.mock
+def test_diff_config_bounds_repeated_pointer_prefixes(monkeypatch):
+    from caddy_mcp import client as client_module
+
+    prefix = "é~/" * 30_000
+    before = {prefix: [False] * 200}
+    after = {prefix: [True] * 200}
+    respx.get("http://caddy.test/config/").respond(json=before)
+    original = client_module._diff
+    generated = 0
+
+    def track(before, after, path=()):
+        nonlocal generated
+        for operation in original(before, after, path):
+            if not path:
+                generated += 1
+            yield operation
+
+    monkeypatch.setattr(client_module, "_diff", track)
+    client = CaddyAdminClient("http://caddy.test")
+    try:
+        result = client.diff_config(after)
+        assert result["truncated"]
+        assert 0 < len(result["patch"]) < generated < 30
+        assert result["patch"][-1]["value"] is True
+    finally:
+        client.close()
+
+
 def test_rejects_unrelated_etag_scope():
     with pytest.raises(ValueError, match="cover the target"):
         CaddyAdminClient("http://caddy.test").patch_config(
@@ -293,7 +370,7 @@ def test_large_and_deep_candidates_are_rejected_before_admin_requests():
 
 @respx.mock
 def test_preview_bounds_serialized_patch_result():
-    respx.get("http://caddy.test/config/routes").respond(json=["a" * (2 * 1024 * 1024)])
+    respx.get("http://caddy.test/config/").respond(json={"routes": ["a" * (2 * 1024 * 1024)]})
     client = CaddyAdminClient("http://caddy.test")
     with pytest.raises(ValueError, match="size limit"):
         client.patch_config("routes/0", "another", method="POST")
@@ -305,3 +382,154 @@ def test_load_preview_distinguishes_boolean_from_number(monkeypatch):
     respx.get("http://caddy.test/config/").respond(json={"items": [True]})
     client = CaddyAdminClient("http://caddy.test")
     assert client.load_config({"items": [1]})["changes"]["changed"] == ["items"]
+
+
+@pytest.mark.parametrize(("suffix", "value", "rule"), [
+    ("trusted_proxies", {"source": "static", "ranges": ["0:0:0:0:0:0:0:0/0"]}, "CADDY004"),
+    ("routes/0/handle/0/transport", {"tls": {"insecure_skip_verify": True}}, "CADDY002"),
+    ("routes/0/handle/0/transport/tls/insecure_skip_verify", True, "CADDY002"),
+    ("/admin/listen", "0.0.0.0:2019", "CADDY001"),
+])
+@respx.mock
+def test_patch_preview_detects_new_policy_findings_in_context(suffix, value, rule):
+    server = {
+        "trusted_proxies": {"source": "static", "ranges": []},
+        "routes": [{"handle": [
+            {"handler": "reverse_proxy", "transport": {"tls": {"insecure_skip_verify": False}}},
+            {"handler": "file_server", "browse": {}},
+        ]}],
+    }
+    root = {"admin": {"listen": "localhost:2019"}, "apps": {"http": {"servers": {"s": server}}}}
+    snapshot = respx.get("http://caddy.test/config/").respond(json=root, headers={"ETag": '"/config/ revision"'})
+    path = suffix[1:] if suffix.startswith("/") else f"apps/http/servers/s/{suffix}"
+    preview = CaddyAdminClient("http://caddy.test").patch_config(path, value)
+    assert [finding["rule_id"] for finding in preview["new_findings"]] == [rule]
+    assert preview["policy_findings"] == preview["new_findings"]
+    assert snapshot.call_count == 1
+
+
+@pytest.mark.parametrize("method", ["PATCH", "PUT", "DELETE", "POST"])
+@pytest.mark.parametrize("dry_run", [True, False])
+@respx.mock
+def test_rejects_trailing_ellipsis_outside_bulk_append(method, dry_run):
+    with pytest.raises(ValueError, match="trailing"):
+        CaddyAdminClient("http://caddy.test").patch_config(
+            "routes/0/handle/%2e%2e%2e", {}, method=method, dry_run=dry_run,
+        )
+    assert not respx.calls
+
+
+@respx.mock
+def test_bulk_append_checks_target_and_guards_apply():
+    root = respx.get("http://caddy.test/config/")
+    route = respx.post("http://caddy.test/config/routes/...")
+    client = CaddyAdminClient("http://caddy.test")
+    root.respond(json={"routes": {}}, headers={"ETag": '"/config/ before"'})
+    with pytest.raises(ValueError, match="existing array"):
+        client.patch_config("routes/...", [1], method="POST", dry_run=False)
+    assert not route.called
+    tag = '"/config/ revision"'
+    root.respond(json={"routes": []}, headers={"ETag": tag})
+    route.respond(200)
+    client.patch_config("routes/...", [1], method="POST", dry_run=False)
+    assert route.calls.last.request.headers["If-Match"] == tag
+
+
+@pytest.mark.parametrize(("error", "message"), [
+    (httpx.ReadTimeout, "Outcome unknown; re-read config before retrying"),
+    (httpx.ConnectError, "was unreachable"),
+])
+def test_mutation_transport_failure_reports_outcome(monkeypatch, error, message):
+    def fail(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={}, headers={"ETag": '"/config/ revision"'})
+        assert request.method == "POST"
+        raise error("timed out", request=request)
+
+    client = CaddyAdminClient("http://caddy.test")
+    client.close()
+    with httpx.Client(base_url=client.admin_url, transport=httpx.MockTransport(fail)) as transport:
+        monkeypatch.setattr(client, "_http", transport)
+        with pytest.raises(CaddyAPIError, match=message):
+            client.patch_config("routes", {}, method="POST", dry_run=False)
+
+
+@pytest.mark.parametrize("response", [
+    {"content": b"x" * 129},
+    {"content": b"x", "headers": {"Content-Encoding": "gzip"}},
+    {"content": b"<html>"},
+    {"json": {"unexpected": True}},
+])
+@respx.mock
+def test_unusable_successful_mutation_response_is_ambiguous(monkeypatch, response):
+    monkeypatch.setattr("caddy_mcp.client.MAX_RESPONSE_BYTES", 128)
+    respx.post("http://caddy.test/load").respond(200, **response)
+    with pytest.raises(CaddyAPIError, match="Outcome unknown; re-read config") as exc:
+        CaddyAdminClient("http://caddy.test").load_config({}, dry_run=False, allow_admin_change=True)
+    assert exc.value.outcome_unknown
+    assert exc.value.status_code == 200
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@respx.mock
+def test_patch_rejects_excessive_resulting_depth(dry_run):
+    tag = '"/config/ revision"'
+    respx.get("http://caddy.test/config/").respond(json={}, headers={"ETag": tag})
+    value = {}
+    for _ in range(62):
+        value = {"child": value}
+    route = respx.put("http://caddy.test/config/a/b/c").respond(200)
+    with pytest.raises(ValueError, match="nesting limit"):
+        CaddyAdminClient("http://caddy.test").patch_config("a/b/c", value, method="PUT", dry_run=dry_run)
+    assert not route.called
+
+
+def test_fleet_truncates_and_detects_drift_even_when_reports_are_skipped():
+    from caddy_mcp.validation import MAX_PREVIEW_BYTES, bounded_json
+
+    desired = {"a": "x" * 300_000}
+    snapshots = {str(index).zfill(2): {} for index in range(15)}
+    snapshots["last"] = desired
+    result = diff_fleet(desired, snapshots)
+    assert result["drifted"] == sorted(snapshots.keys() - {"last"})
+    assert result["instances"]["00"]["patch"] == [{"op": "add", "path": "/a", "value": desired["a"]}]
+    assert result["instances"]["13"] == {"patch": [], "truncated": True}
+    assert result["instances"]["14"] == result["instances"]["last"] == {
+        "patch": [], "truncated": True, "skipped": True,
+    }
+    bounded_json(result, limit=MAX_PREVIEW_BYTES)
+
+
+def test_diff_only_formats_pointers_for_changes(monkeypatch):
+    from caddy_mcp import client
+
+    original = client._pointer
+    paths = []
+
+    def record(parts):
+        paths.append(parts)
+        return original(parts)
+
+    monkeypatch.setattr(client, "_pointer", record)
+    before = {"~/" * 1000: [0] * 999 + [1]}
+    after = {"~/" * 1000: [0] * 999 + [2]}
+    assert list(client._diff(before, after)) == [{"op": "replace", "path": "/" + "~0~1" * 1000 + "/999", "value": 2}]
+    assert paths == [("~/" * 1000, "999")]
+
+
+@respx.mock
+def test_inventory_includes_dynamic_upstreams_in_error_and_named_routes():
+    dynamic = {"source": "srv", "name": "service.example.test"}
+    route = {"handle": [{"handler": "reverse_proxy", "dynamic_upstreams": dynamic}]}
+    config = {"apps": {"http": {"servers": {"demo": {
+        "errors": {"routes": [route]}, "named_routes": {"backend": route},
+    }}}}}
+    respx.get("http://caddy.test/config/").respond(json=config)
+    errors, named = CaddyAdminClient("http://caddy.test").reverse_proxy_upstreams()
+    assert errors == {
+        "server": "demo", "route_index": 0, "hosts": [], "upstreams": [],
+        "source": "errors", "dynamic_upstreams": dynamic,
+    }
+    assert named == {
+        **errors, "source": "named_routes", "route_index": None, "route_name": "backend",
+    }

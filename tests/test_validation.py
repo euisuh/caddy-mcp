@@ -1,6 +1,25 @@
+import shutil
+
 import pytest
 
-from caddy_mcp.validation import normalize_admin_url, normalize_config_path
+from caddy_mcp.caddyfile import adapt_caddyfile
+from caddy_mcp.validation import normalize_admin_url, normalize_config_path, redact
+
+
+@pytest.mark.skipif(shutil.which("caddy") is None, reason="Caddy is required for adaptation")
+def test_redact_adapted_authorization_header():
+    adapted = adapt_caddyfile(':8080 {\n reverse_proxy localhost:9000 {\n header_up Authorization "Bearer x"\n }\n}')
+    handler = redact(adapted["config"])["apps"]["http"]["servers"]["srv0"]["routes"][0]["handle"][0]
+    marker = handler["headers"]["request"]["set"]["Authorization"]
+    assert marker.startswith("[REDACTED:") and "Bearer x" not in str(handler)
+
+
+@pytest.mark.parametrize("header", ["AUTHORIZATION", "proxy-Authorization", "Cookie", "set-cookie", "X-API-KEY", "x-auth-token"])
+def test_redact_credential_headers(header):
+    first = redact({header: ["fixture-credential"]})
+    assert first[header].startswith("[REDACTED:")
+    assert redact(first) == first
+    assert redact({header: ["changed"]}) != first
 
 
 def test_normalize_admin_url_defaults_loopback():

@@ -4,11 +4,13 @@ import shutil
 import socket
 import subprocess
 import time
+from copy import deepcopy
+from pathlib import Path
 
 import pytest
 
 from caddy_mcp.caddyfile import adapt_caddyfile, validate_caddyfile
-from caddy_mcp.client import CaddyAdminClient, CaddyAPIError
+from caddy_mcp.client import CaddyAdminClient, CaddyAPIError, _preview_patch
 
 if os.environ.get("CI", "").lower() in {"1", "true"} and shutil.which("caddy") is None:
     pytest.fail("CI requires Caddy for live integration tests", pytrace=False)
@@ -68,6 +70,35 @@ def test_get_config(live_caddy):
     assert "admin" in config["config"] and config["etag"]
 
 
+@pytest.mark.parametrize(("method", "path", "value"), [
+    (method, path, value)
+    for method in ("PUT", "POST", "PATCH", "DELETE")
+    for path, value in (
+        ("logging/logs/default/level", "ERROR"),
+        ("logging/logs/other/level", "ERROR"),
+        ("logging/logs/default/exclude/0", "http.log.beta"),
+        ("logging/logs/default/exclude/1", "http.log.beta"),
+    )
+] + [("POST", "logging/logs/default/exclude/...", ["http.log.beta"])])
+def test_patch_preview_matches_live_caddy(live_caddy, method, path, value):
+    root = live_caddy.get_config()["config"]
+    root["logging"] = {"logs": {"default": {"level": "WARN", "exclude": ["http.log.alpha"]}}}
+    live_caddy.load_config(root, dry_run=False)
+    api_path = f"/config/{path}"
+    args = {} if method == "DELETE" else {"json": value}
+    try:
+        live_caddy.patch_config(path, value, method=method)
+    except (CaddyAPIError, ValueError):
+        response = live_caddy._http.request(method, api_path, **args)
+        assert not response.is_success, response.text
+        assert live_caddy.get_config()["config"] == root
+    else:
+        _, _, candidate = _preview_patch(deepcopy(root), path.split("/"), value, method, api_path)
+        response = live_caddy._http.request(method, api_path, **args)
+        assert response.is_success, response.text
+        assert live_caddy.get_config()["config"] == candidate
+
+
 def test_load_config(live_caddy):
     config = live_caddy.get_config()["config"]
     config["logging"] = {"logs": {"default": {"level": "ERROR"}}}
@@ -124,7 +155,7 @@ def test_proxy_health_and_route_edits(live_caddy):
 
     indexed = live_caddy.patch_config(f"{path}/0", new_route, method="POST")
     assert indexed["after"] == [route, new_route]
-    assert indexed["etag"] == live_caddy.get_config(path)["etag"]
+    assert indexed["etag"] == live_caddy.get_config()["etag"]
     live_caddy.patch_config(f"{path}/0", new_route, method="POST", dry_run=False, if_match=indexed["etag"])
     assert live_caddy.get_config(path)["config"] == indexed["after"]
 
@@ -162,7 +193,7 @@ def test_nested_patch_rejects_concurrent_route_reorder(live_caddy):
     leaf_tag = live_caddy.get_config(leaf_path)["etag"]
     preview = live_caddy.patch_config(leaf_path, "127.0.0.1:39082")
     assert preview["before"] == upstream
-    assert preview["etag"] == live_caddy.get_config(array_path)["etag"]
+    assert preview["etag"] == live_caddy.get_config()["etag"]
 
     live_caddy.patch_config(array_path, routes[::-1], dry_run=False, if_match=preview["etag"])
     assert live_caddy.get_config(leaf_path)["etag"] == leaf_tag
@@ -203,6 +234,52 @@ def test_dict_creation_and_null_patch(live_caddy):
     post = live_caddy.patch_config("logging/logs", {}, method="POST")
     live_caddy.patch_config("logging/logs", {}, method="POST", dry_run=False, if_match=post["etag"])
     assert live_caddy.get_config(path)["config"] == {"logs": {}}
+
+
+@pytest.mark.asyncio
+async def test_readme_indexed_patch(live_caddy, monkeypatch):
+    from fastmcp import Client
+
+    from caddy_mcp.server import build_server
+
+    monkeypatch.setenv("CADDY_ADMIN_URL", live_caddy.admin_url)
+    monkeypatch.setenv("CADDY_READ_ONLY", "0")
+    monkeypatch.setenv("CADDY_REQUIRE_ETAG", "1")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    config = live_caddy.get_config()["config"]
+    config["apps"] = {"http": {"servers": {"demo": {
+        "listen": [f"127.0.0.1:{port}"],
+        "automatic_https": {"disable": True},
+        "routes": [{
+            "match": [{"host": ["app.home.lan"]}],
+            "handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "app:3000"}]}],
+        }],
+    }}}}
+    live_caddy.load_config(config, dry_run=False)
+
+    readme = (Path(__file__).resolve().parents[2] / "README.md").read_text()
+    example = readme.split("## Example session", 1)[1].split("```text\n", 1)[1].split("```", 1)[0]
+    preview_command, apply_command = [
+        command for command in example.split("\n\n") if command.startswith("> patch_config(")
+    ]
+    invocation, output = preview_command.splitlines()
+    preview_args = json.loads(invocation.removeprefix("> patch_config(").removesuffix(")"))
+    expected = json.loads(output)
+    invocation, output = apply_command.splitlines()
+    apply_args = json.loads(invocation.removeprefix("> patch_config(").removesuffix(")"))
+    assert apply_args == {**preview_args, "dry_run": False, "if_match": expected["etag"]}
+
+    async with Client(build_server()) as mcp:
+        preview = (await mcp.call_tool("patch_config", preview_args)).data
+        scope = '"/config/ '
+        assert expected["etag"].startswith(scope)
+        assert preview["etag"].startswith(scope)
+        assert preview == {**expected, "etag": preview["etag"]}
+        applied = await mcp.call_tool("patch_config", {**apply_args, "if_match": preview["etag"]})
+        assert applied.data == json.loads(output)
+        assert live_caddy.get_config(preview_args["path"])["config"] == preview_args["value"]
 
 
 @pytest.mark.asyncio

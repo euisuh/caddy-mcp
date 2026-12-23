@@ -1,0 +1,49 @@
+name: Caddy policy scan
+description: Adapt a Caddyfile in an isolated container and generate a SARIF report
+inputs:
+  caddyfile:
+    description: Path to a standalone Caddyfile relative to the checkout
+    default: Caddyfile
+  fail-on-findings:
+    description: Fail the step when the scan reports findings
+    default: 'false'
+outputs:
+  sarif:
+    description: Absolute path to the generated SARIF report
+    value: ${{ steps.scan.outputs.sarif }}
+runs:
+  using: composite
+  steps:
+    - id: scan
+      shell: bash
+      env:
+        CADDYFILE_PATH: ${{ inputs.caddyfile }}
+        FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: |
+        case "$CADDYFILE_PATH" in
+          /*) echo 'Use a repository-relative Caddyfile path' >&2; exit 2 ;;
+        esac
+        workspace=$(realpath "$GITHUB_WORKSPACE")
+        source_file=$(realpath "$workspace/$CADDYFILE_PATH")
+        if [[ "$source_file" != "$workspace/"* || ! -f "$source_file" ]]; then
+          echo 'Caddyfile must be a regular file inside the checkout' >&2
+          exit 2
+        fi
+        args=()
+        case "$FAIL_ON_FINDINGS" in
+          true) args+=(--fail-on-findings) ;;
+          false) ;;
+          *) echo 'fail-on-findings must be true or false' >&2; exit 2 ;;
+        esac
+        image=$(docker build --quiet "$GITHUB_ACTION_PATH")
+        report=$(mktemp "$RUNNER_TEMP/caddy-policy-XXXXXX.sarif")
+        status=0
+        docker run --rm -i --network none --read-only --cap-drop ALL \
+          --security-opt no-new-privileges --pids-limit 64 --memory 256m --cpus 1 \
+          --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+          "$image" caddy-policy-scan --caddyfile-stdin "${args[@]}" -- "${source_file#"$workspace/"}" \
+          < "$source_file" > "$report" || status=$?
+        if [[ -s "$report" ]]; then
+          echo "sarif=$report" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$status"

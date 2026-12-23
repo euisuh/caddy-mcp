@@ -84,7 +84,7 @@ def validate_caddyfile(caddyfile: str) -> dict[str, Any]:
     return _validation_result(_run_caddy(["validate"], caddyfile))
 
 
-def adapt_caddyfile(caddyfile: str, dry_run: bool = False) -> dict[str, Any]:
+def adapt_caddyfile(caddyfile: str, dry_run: bool = False, *, strict_imports: bool = False) -> dict[str, Any]:
     if dry_run:
         if len(caddyfile) > MAX_CONFIG_BYTES or len(caddyfile.encode("utf-8")) > MAX_CONFIG_BYTES:
             raise ValueError("Config exceeds the 1 MiB input limit")
@@ -92,6 +92,8 @@ def adapt_caddyfile(caddyfile: str, dry_run: bool = False) -> dict[str, Any]:
         bounded_json(result, limit=MAX_PREVIEW_BYTES)
         return result
     completed = _run_caddy(["adapt"], caddyfile)
+    if strict_imports and "No files matching import glob pattern" in completed.stderr:
+        return {"ok": False, "unmatched_import": True}
     if completed.returncode != 0:
         result = {"ok": False, "stdout": completed.stdout, "stderr": completed.stderr, "returncode": completed.returncode}
         bounded_json(result, limit=MAX_PREVIEW_BYTES)
