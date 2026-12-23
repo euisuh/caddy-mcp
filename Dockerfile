@@ -1,4 +1,4 @@
-FROM caddy:2.11.4 AS caddy
+FROM caddy:2.11.9 AS caddy
 # Copy only the executable bytes so Caddy can run with --cap-drop ALL.
 RUN install -m 0755 /usr/bin/caddy /tmp/caddy
 
