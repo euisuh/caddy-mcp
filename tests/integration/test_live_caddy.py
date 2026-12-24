@@ -313,3 +313,115 @@ async def test_guarded_mcp_session(live_caddy, monkeypatch):
         with pytest.raises(ToolError, match="412.*Config changed since read"):
             await mcp.call_tool("patch_config", apply)
         print("patch_config replay → 412 stale ETag")
+
+
+def test_explain_request_matches_adapted_caddyfile():
+    from caddy_mcp.trace import trace_request
+
+    result = adapt_caddyfile("""
+{
+    admin off
+    auto_https off
+}
+http://example.com {
+    handle /api/* {
+        reverse_proxy api:80
+    }
+    handle_path /static/* {
+        reverse_proxy static:80
+    }
+    redir /old /new
+    handle {
+        reverse_proxy web:80
+    }
+}
+http://routed.example {
+    route /r/* {
+        reverse_proxy routed:80
+    }
+    route {
+        reverse_proxy fallback:80
+    }
+}
+""")
+    config = result["config"]
+
+    def upstream(path, host="example.com"):
+        server = trace_request(config, host, path)["servers"][0]
+        return server["upstreams"] and server["upstreams"][0]["dial"], server["handlers"][-1]["handler"]
+
+    assert upstream("/api/x") == ("api:80", "reverse_proxy")
+    assert upstream("/static/a.css")[0] == "static:80"
+    assert upstream("/r/x", "routed.example")[0] == "routed:80"  # route stops at first responder
+    assert upstream("/other")[0] == "web:80"
+    assert upstream("/old") == (None, "static_response")
+
+
+def _tagged(routes, chain=()):
+    """Fill every route with an X-Trace header handler, an optional subroute and a static_response naming the route."""
+    for i, route in enumerate(routes):
+        rid = "-".join(map(str, (*chain, i)))
+        sub = route.pop("sub", None)
+        respond = route.pop("respond", True)
+        handle = [{"handler": "headers", "response": {"add": {"X-Trace": [rid]}}}]
+        if sub:
+            handle.append({"handler": "subroute", "routes": _tagged(sub, (*chain, i))})
+        if respond:
+            handle.append({"handler": "static_response", "body": rid})
+        route["handle"] = handle
+    return routes
+
+
+TRACE_TREES = {
+    "terminal-in-subroute": [
+        {"sub": [{"terminal": True, "respond": False}], "respond": True},
+        {},
+    ],
+    "group-first-wins": [
+        {"match": [{"path": ["/g/*"]}], "group": "g", "respond": False},
+        {"match": [{"path": ["/g/*"]}], "group": "g"},
+        {"match": [{"path": ["/g/*"]}]},
+    ],
+    "not-and-path-globs": [
+        {"match": [{"path": ["/a?c", "/pre*"], "not": [{"path": ["/pre/skip*"]}]}], "respond": False},
+        {"match": [{"path": ["*.css"]}]},
+        {"match": [{"path": ["*mid*"]}, {"method": ["POST"]}]},
+        {"match": [{"host": ["*.example.test"]}]},
+    ],
+    "nested-subroutes": [
+        {"match": [{"path": ["/n/*"]}], "respond": False, "sub": [
+            {"match": [{"method": ["POST"]}], "sub": [{"respond": False}, {}]},
+            {"respond": False, "sub": [{"match": [{"path": ["/n/x"]}], "terminal": True, "respond": False}]},
+        ]},
+        {},
+    ],
+}
+TRACE_REQUESTS = [
+    ("a.test", "/", "GET"), ("a.test", "/g/x", "GET"), ("a.test", "/abc", "GET"), ("a.test", "/pre/skip1", "GET"),
+    ("a.test", "/pre/z", "GET"), ("a.test", "/s/app.css", "GET"), ("a.test", "/x/MID/y", "POST"),
+    ("sub.example.test", "/q", "GET"), ("a.test", "/n/x", "GET"), ("a.test", "/n/y", "POST"), ("a.test", "/n/y", "GET"),
+]
+
+
+@pytest.mark.parametrize("tree", TRACE_TREES)
+def test_explain_request_matches_live_requests(live_caddy, tree):
+    import httpx
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    routes = _tagged(deepcopy(TRACE_TREES[tree]))
+    config = live_caddy.get_config()["config"]
+    config["apps"] = {"http": {"servers": {"s": {
+        "listen": [f"127.0.0.1:{port}"], "routes": routes, "automatic_https": {"disable": True},
+    }}}}
+    live_caddy.load_config(config, dry_run=False)
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5) as http:
+        for host, path, method in TRACE_REQUESTS:
+            live = http.request(method, path, headers={"Host": host})
+            trace = live_caddy.explain(host, path, method)["servers"][0]
+            assert trace["complete"], (tree, host, path, trace)
+            ids = lambda handlers, name: sorted("-".join(map(str, h["route"])) for h in handlers if h["handler"] == name)  # noqa: E731
+            assert sorted(live.headers.get_list("x-trace")) == ids(trace["handlers"], "headers"), (tree, host, path, method)
+            responders = ids(trace["handlers"], "static_response")
+            assert live.text == (responders[0] if responders else ""), (tree, host, path, method)

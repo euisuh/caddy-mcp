@@ -533,3 +533,24 @@ def test_inventory_includes_dynamic_upstreams_in_error_and_named_routes():
     assert named == {
         **errors, "source": "named_routes", "route_index": None, "route_name": "backend",
     }
+
+
+@respx.mock
+def test_load_preview_new_findings_exclude_existing_ones():
+    from caddy_mcp.policy import policy_findings
+
+    noisy = {"apps": {"http": {"servers": {"s": {"routes": [{"handle": [{"handler": "file_server"}]}]}}}}}
+    existing = policy_findings(noisy)
+    assert existing, "fixture must trigger an existing finding"
+    respx.get("http://caddy.test/config/").mock(return_value=httpx.Response(200, json=noisy, headers={"Etag": '"/config/ 1"'}))
+    result = CaddyAdminClient("http://caddy.test").load_config(noisy)
+    assert result["policy_findings"] == existing and result["new_findings"] == []
+
+
+def test_inventory_rejects_non_dict_shapes():
+    for servers in ({"s": "x"}, {"s": {"routes": ["x"]}}):
+        with respx.mock:
+            respx.get("http://caddy.test/config/").mock(return_value=httpx.Response(
+                200, json={"apps": {"http": {"servers": servers}}}))
+            with pytest.raises(CaddyAPIError):
+                CaddyAdminClient("http://caddy.test").reverse_proxy_upstreams()

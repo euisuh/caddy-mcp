@@ -25,12 +25,13 @@ class BearerTokenAuthMiddleware:
 
     def __init__(self, app, token: str) -> None:
         self.app = app
-        self.expected = f"Bearer {token}".encode("utf-8")
+        self.expected = token.encode("utf-8")
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "http":
             headers = {k.lower(): v for k, v in scope.get("headers", [])}
-            if not secrets.compare_digest(headers.get(b"authorization", b""), self.expected):
+            scheme, _, supplied = headers.get(b"authorization", b"").partition(b" ")
+            if scheme.lower() != b"bearer" or not secrets.compare_digest(supplied, self.expected):
                 response = JSONResponse(
                     {"error": "unauthorized", "detail": "Missing or invalid bearer token"},
                     status_code=401,

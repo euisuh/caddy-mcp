@@ -60,3 +60,19 @@ def test_host_and_origin_allowlist(monkeypatch):
     assert status(app, headers=[(b"host", b"localhost:8001"), (b"host", b"localhost:8001")]) == 403
     assert status(app, headers=[(b"host", b"proxy.test"), (b"origin", b"null")]) == 403
     assert status(app, headers=[]) == 403
+
+
+def test_bearer_scheme_is_case_insensitive(monkeypatch):
+    monkeypatch.setenv("MCP_BEARER_TOKEN", "s3cret")
+    app = build(get_sse_middleware())
+    for value in (b"bearer s3cret", b"BEARER s3cret"):
+        assert status(app, headers=[(b"host", b"localhost:8000"), (b"authorization", value)]) == 200
+    for value in (b"Bearer S3cret", b"Basic s3cret", b"s3cret", b"Bearer  s3cret"):
+        assert status(app, headers=[(b"host", b"localhost:8000"), (b"authorization", value)]) == 401
+
+
+def test_healthz_skips_host_check(monkeypatch):
+    monkeypatch.setenv("MCP_BEARER_TOKEN", "s3cret")
+    app = build(get_sse_middleware())
+    assert status(app, "/healthz", [(b"host", b"10.1.2.3:8000")]) == 200
+    assert status(app, "/sse", [(b"host", b"10.1.2.3:8000")]) == 403
