@@ -113,10 +113,10 @@ def test_ipv6_host_and_bad_servers():
         trace_request({"apps": {"http": {"servers": {"s": 1}}}}, "h", "/")
 
 
-def test_inner_terminal_does_not_end_outer_chain():
+def test_inner_terminal_ends_whole_request():  # verified against live Caddy 2.11
     sub = {"handler": "subroute", "routes": [{"handle": [{"handler": "headers"}], "terminal": True}]}
     r = _t(_cfg({"handle": [sub, {"handler": "static_response"}]}))
-    assert [h["handler"] for h in r["handlers"]] == ["subroute", "headers", "static_response"]
+    assert [h["handler"] for h in r["handlers"]] == ["subroute", "headers"]
 
 
 def test_templates_and_pass_thru_are_not_responders():
@@ -142,3 +142,23 @@ def test_supported_matcher_rules_out_before_unsupported():
 def test_query_string_and_escapes_ignored_in_path():
     cfg = _cfg({"match": [{"path": ["/a b"]}], "handle": [PROXY_A]})
     assert _t(cfg, path="/a%20b?x=1")["matched_routes"] == [[0]]
+
+
+def test_unmodelled_handlers_mark_incomplete_and_invoke_is_followed():
+    r = _t(_cfg({"handle": [{"handler": "authentication"}, PROXY_A]}))
+    assert r["complete"] is False
+    assert _t(_cfg({"handle": [{"handler": "metrics"}, PROXY_A]}))["upstreams"] is None
+    cfg = _cfg({"handle": [{"handler": "invoke", "name": "n"}, PROXY_B]})
+    srv = cfg["apps"]["http"]["servers"]["s"]
+    srv["named_routes"] = {"n": {"handle": [{"handler": "headers"}, PROXY_A]}}
+    r = _t(cfg)
+    assert r["complete"] and r["upstreams"] == PROXY_A["upstreams"]
+    srv["named_routes"] = {}
+    assert _t(cfg)["complete"] is False
+
+
+def test_prefix_suffix_patterns_are_plain_strings():
+    def hit(pattern, path):
+        return bool(_t(_cfg({"match": [{"path": [pattern]}], "handle": [PROXY_A]}), path=path)["matched_routes"])
+    assert hit("/a?b*", "/a%3Fbc") and not hit("/a?b*", "/axbc")
+    assert hit("*[x]", "/p[x]") and not hit("*[x]", "/px")

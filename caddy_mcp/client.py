@@ -117,6 +117,14 @@ class CaddyAdminClient:
             raise CaddyAPIError("GET", "/config/", 200, "Expected a config object or null.")
         return before, current["etag"]
 
+    def explain(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Trace a request against the live config; redacted and size-bounded."""
+        from caddy_mcp.trace import trace_request  # trace imports this module
+
+        result = self._visible(trace_request(self._root_config()[0], *args, **kwargs))
+        bounded_json(result, limit=MAX_PREVIEW_BYTES)
+        return result
+
     def diff_config(self, config: dict) -> dict[str, Any]:
         """Compare a candidate JSON config to the active config without applying it."""
         bounded_json(validate_json_object(config, "config"))

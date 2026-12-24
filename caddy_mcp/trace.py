@@ -16,7 +16,9 @@ from caddy_mcp.client import CaddyAPIError
 SUPPORTED = {"host", "path", "method", "header", "remote_ip", "not"}
 EFFECT_HANDLERS = {"rewrite", "vars", "map"}  # change later matching; not simulated
 # Handlers that write the response and never call the next handler.
-RESPONDERS = {"reverse_proxy", "static_response", "file_server", "error", "redir"}  # file_server: unless pass_thru
+RESPONDERS = {"reverse_proxy", "static_response", "file_server", "error", "redir", "metrics", "acme_server"}  # file_server: unless pass_thru
+# Handlers known to call the next handler. Anything else marks the trace incomplete.
+PASSTHROUGH = {"headers", "encode", "templates", "request_body", "push", "tracing", "log_append", "intercept", "subroute", "invoke"}
 _DEPTH = 32
 
 
@@ -54,8 +56,11 @@ def _match_path(patterns: list, req: dict) -> bool:
         if len(pattern) > 2 and pattern.startswith("*") and pattern.endswith("*") and pattern.count("*") == 2:
             if pattern[1:-1] in path:
                 return True
-        elif pattern.endswith("*") and pattern.count("*") == 1 or pattern.startswith("*") and pattern.count("*") == 1:
-            if _glob(pattern, path, globs=True):
+        elif pattern.count("*") == 1 and pattern.endswith("*"):  # Caddy: plain HasPrefix, no glob chars
+            if path.startswith(pattern[:-1]):
+                return True
+        elif pattern.count("*") == 1 and pattern.startswith("*"):
+            if path.endswith(pattern[1:]):
                 return True
         elif _glob(pattern, path, "/", globs=True):
             return True
@@ -129,12 +134,12 @@ def _responds(handler: dict) -> bool:
     return name in RESPONDERS and not (name == "file_server" and handler.get("pass_thru"))
 
 
-def _walk(routes: list, req: dict, state: dict, chain: list, depth: int) -> str | None:
-    """"responded": a handler wrote the response (stops everything); "terminal": a
-    terminal route ended this route list only (outer chain continues)."""
+def _walk(routes: list, req: dict, state: dict, chain: list, depth: int) -> bool:
+    """True once the request is finished: a handler wrote the response or a `terminal`
+    route matched (at any depth, Caddy ends the whole request)."""
     if depth > _DEPTH:
         state["complete"] = False
-        return "responded"
+        return True
     seen_groups: set = set()
     for index, route in enumerate(routes):
         if not isinstance(route, dict):
@@ -152,20 +157,25 @@ def _walk(routes: list, req: dict, state: dict, chain: list, depth: int) -> str 
         for handler in route.get("handle") or []:
             if not isinstance(handler, dict):
                 continue
+            name = handler.get("handler")
             state["handlers"].append({"route": here, **_summary(handler)})
-            if handler.get("handler") in EFFECT_HANDLERS:
+            if name in EFFECT_HANDLERS or name not in RESPONDERS | PASSTHROUGH:
                 state["complete"] = False
-            if handler.get("handler") == "subroute" and _walk(
-                handler.get("routes") or [], req, state, here, depth + 1
-            ) == "responded":
-                return "responded"
-            if handler.get("handler") == "reverse_proxy":
+            if name == "subroute" and _walk(handler.get("routes") or [], req, state, here, depth + 1):
+                return True
+            if name == "invoke":
+                named = state["named_routes"].get(handler.get("name"))
+                if not isinstance(named, dict):
+                    state["complete"] = False
+                elif _walk([{**named, "match": None}], req, state, here, depth + 1):
+                    return True
+            if name == "reverse_proxy":
                 state["upstreams"] = handler.get("upstreams", [])
             if _responds(handler):
-                return "responded"
+                return True
         if route.get("terminal"):
-            return "terminal"
-    return None
+            return True
+    return False
 
 
 def trace_request(
@@ -191,7 +201,8 @@ def trace_request(
     for name, srv in servers.items():
         if server is not None and name != server:
             continue
-        state = {"matched_routes": [], "handlers": [], "upstreams": None, "unsupported": set(), "complete": True}
+        state = {"matched_routes": [], "handlers": [], "upstreams": None, "unsupported": set(), "complete": True,
+                 "named_routes": srv.get("named_routes") or {}}
         _walk(srv.get("routes") or [], req, state, [], 0)
         results.append({
             "server": name, "listen": srv.get("listen", []), "matched_routes": state["matched_routes"],

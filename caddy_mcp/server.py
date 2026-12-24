@@ -14,7 +14,6 @@ from caddy_mcp.caddyfile import adapt_caddyfile, local_validation_enabled, valid
 from caddy_mcp.client import CaddyAdminClient, CaddyAPIError, ConfigMethod, diff_fleet
 from caddy_mcp.http import RequestBodyLimitMiddleware
 from caddy_mcp.policy import policy_findings
-from caddy_mcp.trace import trace_request
 from caddy_mcp.validation import bounded_json, redact, redact_diagnostics
 
 
@@ -99,7 +98,7 @@ def build_server() -> FastMCP:
         remote_ip: str | None = None, server: str | None = None,
     ) -> dict[str, Any]:
         """Trace which live HTTP routes, handlers and upstreams a request would hit. Reports unsupported matchers."""
-        return client._visible(trace_request(client._root_config()[0], host, path, method, headers, remote_ip, server))
+        return client.explain(host, path, method, headers, remote_ip, server)
 
     @mcp.resource("caddy://config")
     def config_resource() -> dict[str, Any]:

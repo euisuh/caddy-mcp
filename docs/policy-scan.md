@@ -18,6 +18,7 @@ caddy-policy-scan caddy.json > caddy.sarif
 | `CADDY008` | A static HTTP reverse proxy dials a globally routable IP literal without TLS. |
 | `CADDY009` | A file server lacks a `.*` basename glob in its hide list. |
 | `CADDY010` | One response header handler explicitly sets or adds both a wildcard CORS origin and credentials. Browsers reject this combination for credentialed requests. |
+| `CADDY011` | A route is unreachable: an earlier route in the same list has identical matchers (or none) and ends the request (`terminal` or a responding handler), or shares the later route's `group`. Matchers are compared as exact JSON, so subset relationships are not detected. |
 
 The HTTPS, hostname, and file-serving checks use explicit config signals. They cannot establish header coverage per route, resolve DNS, or account for filesystem permissions and external proxies. See [Caddy admin configuration](https://caddyserver.com/docs/json/admin/) and [Automatic HTTPS](https://caddyserver.com/docs/automatic-https).
 

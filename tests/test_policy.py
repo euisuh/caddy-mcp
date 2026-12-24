@@ -172,3 +172,25 @@ def test_malformed_https_port_does_not_infer_https(port):
     assert policy_findings(config) == []
     config["apps"]["http"]["servers"]["srv"]["tls_connection_policies"] = [{}]
     assert [finding["rule_id"] for finding in policy_findings(config)] == ["CADDY007"]
+
+
+def _routes(*routes):
+    return {"apps": {"http": {"servers": {"s": {"routes": list(routes)}}}}}
+
+
+def _ids(config):
+    return [f["rule_id"] for f in policy_findings(config) if f["rule_id"] == "CADDY011"]
+
+
+def test_caddy011_dead_routes():
+    proxy = {"handler": "reverse_proxy", "upstreams": [{"dial": "a:80"}]}
+    host = [{"host": ["a.test"]}]
+    assert _ids(_routes({"handle": [proxy]}, {"match": host, "handle": [proxy]})) == ["CADDY011"]
+    assert _ids(_routes({"match": host, "terminal": True, "handle": []}, {"match": host, "handle": [proxy]})) == ["CADDY011"]
+    assert _ids(_routes({"match": host, "group": "g", "handle": []}, {"match": host, "group": "g", "handle": []})) == ["CADDY011"]
+    sub = {"handler": "subroute", "routes": [{"handle": [proxy]}, {"handle": [proxy]}]}
+    assert _ids(_routes({"handle": [sub]})) == ["CADDY011"]
+    # reachable: different matchers, non-stopping earlier route, pass_thru file_server
+    assert _ids(_routes({"match": host, "handle": [proxy]}, {"match": [{"host": ["b.test"]}], "handle": [proxy]})) == []
+    assert _ids(_routes({"handle": [{"handler": "headers"}]}, {"handle": [proxy]})) == []
+    assert _ids(_routes({"handle": [{"handler": "file_server", "pass_thru": True}]}, {"handle": [proxy]})) == []

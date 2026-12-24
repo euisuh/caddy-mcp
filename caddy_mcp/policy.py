@@ -23,6 +23,7 @@ RULES = {
     "CADDY008": "A reverse proxy uses plaintext HTTP to a globally routable IP address.",
     "CADDY009": "A file server does not hide dotfiles with a basename glob.",
     "CADDY010": "A response header handler combines a wildcard CORS origin with credentials.",
+    "CADDY011": "A route can never run because an earlier route in the same list always matches first.",
 }
 
 
@@ -104,6 +105,26 @@ def _wildcard_credentialed_cors(node: dict) -> bool:
     )
 
 
+def _shadowed(routes: list) -> bool:
+    """True if a later route is unreachable: an earlier route with the same matchers (or none)
+    ends the request (terminal or responder) or shares the later route's `group`."""
+    from caddy_mcp.trace import _responds  # trace imports client, which imports this module
+
+    earlier = []  # (match key or None for catch-all, stops, group)
+    for route in routes:
+        if not isinstance(route, dict):
+            continue
+        match = [m for m in route.get("match") or [] if m]
+        key = json.dumps(match, sort_keys=True) if match else None
+        group = route.get("group")
+        for prior_key, stops, prior_group in earlier:
+            if (prior_key is None or prior_key == key) and (stops or (group is not None and group == prior_group)):
+                return True
+        handlers = [h for h in route.get("handle") or [] if isinstance(h, dict)]
+        earlier.append((key, bool(route.get("terminal")) or any(map(_responds, handlers)), group))
+    return False
+
+
 def policy_findings(value: object) -> list[dict[str, str]]:
     """Scan a complete config for advisory policy findings."""
     config = value if isinstance(value, dict) else {}
@@ -170,6 +191,8 @@ def policy_findings(value: object) -> list[dict[str, str]]:
             hide = node.get("hide")
             if not isinstance(hide, list) or ".*" not in hide:
                 found.add("CADDY009")
+        if isinstance(node.get("routes"), list) and _shadowed(node["routes"]):
+            found.add("CADDY011")
         proxies = node.get("trusted_proxies")
         if isinstance(proxies, dict) and proxies.get("source") == "static":
             proxies = proxies.get("ranges")
