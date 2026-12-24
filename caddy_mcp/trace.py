@@ -9,14 +9,14 @@ from __future__ import annotations
 import re
 from ipaddress import ip_address, ip_network
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from caddy_mcp.client import CaddyAPIError
 
 SUPPORTED = {"host", "path", "method", "header", "remote_ip", "not"}
 EFFECT_HANDLERS = {"rewrite", "vars", "map"}  # change later matching; not simulated
 # Handlers that write the response and never call the next handler.
-RESPONDERS = {"reverse_proxy", "static_response", "file_server", "error", "redir", "templates"}
+RESPONDERS = {"reverse_proxy", "static_response", "file_server", "error", "redir"}  # file_server: unless pass_thru
 _DEPTH = 32
 
 
@@ -96,19 +96,23 @@ def _match_remote_ip(spec: dict, req: dict) -> bool:
 def _match_set(matchers: dict, req: dict, unsupported: set) -> bool:
     ok = True
     for name, spec in matchers.items():
+        if name not in SUPPORTED:
+            continue
         if ok and name == "remote_ip" and not req["remote_ip"]:
             unsupported.add("remote_ip (not supplied)")
         elif ok and name == "header" and not req["headers"]:
             unsupported.add("header (not supplied)")
         if name == "not":
             ok = ok and not any(_match_set(s, req, unsupported) for s in spec or [] if isinstance(s, dict))
-        elif name in SUPPORTED:
+        else:
             fn = {"host": _match_host, "path": _match_path, "method": _match_method,
                   "header": _match_header, "remote_ip": _match_remote_ip}[name]
             ok = ok and bool(fn(spec or ([] if name != "header" else {}), req))
-        else:
-            unsupported.add(name)
-            ok = False
+    if ok:  # unsupported matchers only matter if every supported one matched
+        for name in matchers:
+            if name not in SUPPORTED:
+                unsupported.add(name)
+                ok = False
     return ok
 
 
@@ -120,11 +124,17 @@ def _summary(handler: dict) -> dict[str, Any]:
     return out
 
 
-def _walk(routes: list, req: dict, state: dict, chain: list, depth: int) -> bool:
-    """Returns True when a terminal route stopped evaluation."""
+def _responds(handler: dict) -> bool:
+    name = handler.get("handler")
+    return name in RESPONDERS and not (name == "file_server" and handler.get("pass_thru"))
+
+
+def _walk(routes: list, req: dict, state: dict, chain: list, depth: int) -> str | None:
+    """"responded": a handler wrote the response (stops everything); "terminal": a
+    terminal route ended this route list only (outer chain continues)."""
     if depth > _DEPTH:
         state["complete"] = False
-        return True
+        return "responded"
     seen_groups: set = set()
     for index, route in enumerate(routes):
         if not isinstance(route, dict):
@@ -138,24 +148,24 @@ def _walk(routes: list, req: dict, state: dict, chain: list, depth: int) -> bool
         if group is not None:
             seen_groups.add(group)
         here = [*chain, index]
-        responded = False
+        state["matched_routes"].append(here)
         for handler in route.get("handle") or []:
             if not isinstance(handler, dict):
                 continue
             state["handlers"].append({"route": here, **_summary(handler)})
             if handler.get("handler") in EFFECT_HANDLERS:
                 state["complete"] = False
-            if handler.get("handler") == "subroute" and _walk(handler.get("routes") or [], req, state, here, depth + 1):
-                return True
+            if handler.get("handler") == "subroute" and _walk(
+                handler.get("routes") or [], req, state, here, depth + 1
+            ) == "responded":
+                return "responded"
             if handler.get("handler") == "reverse_proxy":
                 state["upstreams"] = handler.get("upstreams", [])
-            if handler.get("handler") in RESPONDERS:
-                responded = True
-                break
-        state["matched_routes"].append(here)
-        if responded or route.get("terminal"):
-            return True
-    return False
+            if _responds(handler):
+                return "responded"
+        if route.get("terminal"):
+            return "terminal"
+    return None
 
 
 def trace_request(
@@ -166,7 +176,7 @@ def trace_request(
         ip_address(remote_ip)  # ValueError on bad input
     req = {
         "host": urlsplit("//" + host).hostname or host,
-        "path": path, "method": method.upper(),
+        "path": unquote(urlsplit("//h" + (path if path.startswith("/") else "/" + path)).path) or "/", "method": method.upper(),
         "headers": {k.lower(): [v] if isinstance(v, str) else list(v) for k, v in (headers or {}).items()},
         "remote_ip": remote_ip,
     }

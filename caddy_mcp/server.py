@@ -99,7 +99,7 @@ def build_server() -> FastMCP:
         remote_ip: str | None = None, server: str | None = None,
     ) -> dict[str, Any]:
         """Trace which live HTTP routes, handlers and upstreams a request would hit. Reports unsupported matchers."""
-        return client._visible(trace_request(client._request("GET", "/config/") or {}, host, path, method, headers, remote_ip, server))
+        return client._visible(trace_request(client._root_config()[0], host, path, method, headers, remote_ip, server))
 
     @mcp.resource("caddy://config")
     def config_resource() -> dict[str, Any]:

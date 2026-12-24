@@ -30,7 +30,7 @@ def test_first_terminal_route_wins():
 
 def test_not_and_subroute_terminal():
     r = trace(host="x.example.com", path="/app", method="POST")
-    assert r["matched_routes"] == [[1, 0]] and r["upstreams"] == [{"dial": "b:80"}]
+    assert r["matched_routes"] == [[1], [1, 0]] and r["upstreams"] == [{"dial": "b:80"}]
     assert trace(host="x.example.com", path="/app")["handlers"][-1]["status_code"] == 204
     assert trace(host="x.example.com", path="/admin/x")["matched_routes"] == []
 
@@ -111,3 +111,34 @@ def test_ipv6_host_and_bad_servers():
         trace_request({"apps": {"http": {"servers": [1]}}}, "h", "/")
     with pytest.raises(CaddyAPIError):
         trace_request({"apps": {"http": {"servers": {"s": 1}}}}, "h", "/")
+
+
+def test_inner_terminal_does_not_end_outer_chain():
+    sub = {"handler": "subroute", "routes": [{"handle": [{"handler": "headers"}], "terminal": True}]}
+    r = _t(_cfg({"handle": [sub, {"handler": "static_response"}]}))
+    assert [h["handler"] for h in r["handlers"]] == ["subroute", "headers", "static_response"]
+
+
+def test_templates_and_pass_thru_are_not_responders():
+    r = _t(_cfg({"handle": [{"handler": "templates"}, {"handler": "file_server"}]}))
+    assert [h["handler"] for h in r["handlers"]] == ["templates", "file_server"]
+    r = _t(_cfg({"handle": [{"handler": "file_server", "pass_thru": True}, PROXY_A]}))
+    assert [h["handler"] for h in r["handlers"]] == ["file_server", "reverse_proxy"]
+
+
+def test_matched_routes_preorder():
+    sub = {"handler": "subroute", "routes": [{"handle": [PROXY_A]}]}
+    assert _t(_cfg({"handle": [sub]}))["matched_routes"] == [[0], [0, 0]]
+
+
+def test_supported_matcher_rules_out_before_unsupported():
+    cfg = _cfg({"match": [{"file": {}, "path": ["/php/*"]}], "handle": [PROXY_A]})
+    r = _t(cfg, path="/other")
+    assert r["complete"] is True and r["unsupported"] == []
+    r = _t(cfg, path="/php/x")
+    assert r["complete"] is False and r["unsupported"] == ["file"]
+
+
+def test_query_string_and_escapes_ignored_in_path():
+    cfg = _cfg({"match": [{"path": ["/a b"]}], "handle": [PROXY_A]})
+    assert _t(cfg, path="/a%20b?x=1")["matched_routes"] == [[0]]
