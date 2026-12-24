@@ -26,6 +26,7 @@ Inspect routes and upstream health from your MCP client. Preview changes before 
 | `adapt_caddyfile_text` | Convert a trusted Caddyfile to JSON |
 | `diff_config` | Compare candidate JSON or trusted Caddyfile text to live config and return a JSON Patch |
 | `diff_fleet` | Compare named config snapshots against a shared JSON baseline and propose per-instance patches |
+| `explain_request` | Trace which live routes, handlers and upstream a request would hit |
 | `lint_config` | Scan candidate Caddy JSON for advisory policy findings offline |
 | `load_config` | Preview validation and top-level changes, or replace the active config |
 | `patch_config` | Preview or edit a node: PATCH replaces, PUT creates or inserts, POST sets or appends, DELETE removes (pass `null` as value) |
@@ -43,6 +44,7 @@ MCP resources `caddy://config` and `caddy://upstreams` expose active config and 
 | `CADDY_EXPOSE_SECRETS` | `0` | `1` includes raw values in config reads, previews, and diffs. |
 | `CADDY_ALLOW_STOP` | `0` | `1` registers `stop_caddy` in write mode. |
 | `CADDY_ENABLE_LOCAL_VALIDATION` | unset | `1` enables local Caddyfile tools and JSON validation in load previews for trusted inputs |
+| `CADDY_ADMIN_TIMEOUT` | `10` | Admin API timeout in seconds; must be > 0. Raise it for large `/load` bodies or slow sockets. |
 | `MCP_TRANSPORT` | `stdio` | `stdio`, Streamable HTTP (`http`), or legacy `sse` |
 | `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8000` | HTTP/SSE bind address and port |
 | `MCP_ALLOWED_HOSTS` | unset | Comma-separated extra HTTP authorities, such as `mcp.example.com,proxy.local:8443`. Include the port when clients send one. |
@@ -51,6 +53,10 @@ MCP resources `caddy://config` and `caddy://upstreams` expose active config and 
 The read-only, ETag, secret exposure, and stop settings accept `1/0`, `true/false`, `yes/no`, and `on/off`. Invalid values stop startup.
 
 Opt-in local validation requires a POSIX shell and a `caddy` binary on `PATH`. Match the binary's modules to the target Caddy instance. A load preview reports `validation.valid: null` when local validation is disabled.
+
+## Request tracing
+
+`explain_request(host, path, method="GET", headers=None, remote_ip=None, server=None)` walks the live HTTP routes in order and returns the matched route indexes, the handlers that would run, and the last `reverse_proxy` upstreams. It understands `host`, `path`, `method`, `header`, `remote_ip` and `not` matchers, `subroute` nesting and `terminal` routes. Unsupported matchers (for example `expression`) and handlers that change later matching (`rewrite`, `vars`, `map`) set `complete: false` instead of guessing. Read-only; handler values are redacted unless `CADDY_EXPOSE_SECRETS=1`.
 
 ## Fleet drift review
 
@@ -164,11 +170,11 @@ If Caddy is already on a private Docker network, connect the sidecar to that net
 - Applies require an ETag by default. Pass a root ETag to `load_config` and use the preview ETag for `patch_config`. Patch previews return the ETag from a single root snapshot. For indexed writes with an ETag obtained separately, the ETag must cover the path before the first numeric segment or an ancestor. Bulk append uses POST to an array path ending in `/...`, with an array payload and a root ETag. A stale ETag causes HTTP 412. Re-read the config before retrying a stale or unknown-outcome write. Guarded full replacements use Caddy's `/config/` endpoint. [Caddy API concurrency documentation](https://caddyserver.com/docs/api#concurrent-config-changes)
 - Candidate JSON and Caddyfile text are limited to 1 MiB, including the combined fleet input. JSON nesting is capped at 64 levels. Patch previews and applies check the resulting root. Applies use the checked snapshot's root ETag, even when the caller's ETag is optional. Serialized previews and proxy inventories are capped at 4 MiB. HTTP and SSE reject POST bodies larger than 8 MiB with HTTP 413.
 - Previews warn when a change could disrupt the admin API. Pass `allow_admin_change=True` to apply an admin change or edit the config root with `patch_config`. Use `load_config` to replace the root while preserving the admin settings.
-- Leave local validation disabled for untrusted input. The subprocess has a scrubbed environment, a temporary home and working directory, a 15-second timeout, and caps on input, output and concurrent checks. Caddy can still read files accessible to its OS user and provision modules during validation.
+- Leave local validation disabled for untrusted input. The subprocess has a scrubbed environment, a temporary home and working directory, a 15-second timeout, and caps on input and output. At most two validations run concurrently; further callers get "busy". Caddy can still read files accessible to its OS user and provision modules during validation.
 - Structured config output redacts PEM strings and values under keys ending in token, secret, password, passphrase, or key. It also redacts Authorization, Proxy-Authorization, Cookie, Set-Cookie, X-API-Key, and X-Auth-Token at any depth, case-insensitively. Markers use a process-local HMAC key, so run fleet snapshot reads and comparisons in the same MCP server process. Load and patch inputs reject these markers. Use a targeted patch to preserve credentials elsewhere in the config.
 - With secret exposure disabled, validation responses omit stdout and mask bearer credentials and common quoted JSON secret fields in stderr.
 - Admin requests ignore environment proxy settings and reject redirects. Responses must be uncompressed and are capped at 16 MiB. An unreadable mutation response can mean the write already happened. Re-read config before retrying. Error responses expose at most 500 characters from Caddy's JSON `error` field. Treat config, validation output, and errors as sensitive.
-- HTTP/SSE requests require an allowed Host and, when sent, an allowed Origin. The default authorities are `localhost`, `127.0.0.1`, and `[::1]` at the configured port. Bearer auth applies to MCP endpoints when configured. `/healthz` requires an allowed Host and accepts requests without a token.
+- HTTP/SSE requests require an allowed Host and, when sent, an allowed Origin. The default authorities are `localhost`, `127.0.0.1`, and `[::1]` at the configured port. Bearer auth applies to MCP endpoints when configured. `/healthz` skips the Host check and needs no token, so probes using a pod IP work.
 
 ## Offline policy checks
 

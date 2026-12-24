@@ -14,6 +14,7 @@ ALL_TOOLS = {
     "get_config",
     "diff_config",
     "diff_fleet",
+    "explain_request",
     "lint_config",
     "doctor",
     "list_reverse_proxy_upstreams",
@@ -497,3 +498,19 @@ async def test_slow_upload_times_out_and_releases_its_buffer(monkeypatch):
             if not slow.done():
                 slow.cancel()
                 await asyncio.gather(slow, return_exceptions=True)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "abc", "nan", "inf"])
+def test_admin_timeout_rejects_bad_values(monkeypatch, value):
+    monkeypatch.setenv("CADDY_ADMIN_TIMEOUT", value)
+    with pytest.raises(SystemExit, match="CADDY_ADMIN_TIMEOUT"):
+        build_server()
+
+
+def test_admin_timeout_is_passed_to_client(monkeypatch):
+    monkeypatch.setenv("CADDY_ADMIN_TIMEOUT", "42.5")
+    seen = {}
+    real = __import__("caddy_mcp.server", fromlist=["x"]).CaddyAdminClient
+    monkeypatch.setattr("caddy_mcp.server.CaddyAdminClient", lambda *a, **k: seen.update(k) or real(*a, **k))
+    build_server()
+    assert seen["timeout"] == 42.5

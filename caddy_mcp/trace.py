@@ -1,0 +1,147 @@
+"""Offline route tracer: which routes and handlers would Caddy run for a request?
+
+Supports host, path, method, header, remote_ip and not matchers plus subroute
+nesting and terminal routes. Anything else is reported in `unsupported` and the
+trace is marked incomplete rather than guessed.
+"""
+from __future__ import annotations
+
+import re
+from ipaddress import ip_address, ip_network
+from typing import Any
+
+SUPPORTED = {"host", "path", "method", "header", "remote_ip", "not"}
+EFFECT_HANDLERS = {"rewrite", "vars", "map"}  # change later matching; not simulated
+_DEPTH = 32
+
+
+def _glob(pattern: str, value: str, sep: str = "") -> bool:
+    regex = "".join(
+        "[^%s]*" % re.escape(sep) if ch == "*" and sep else ".*" if ch == "*" else re.escape(ch) for ch in pattern
+    )
+    return re.fullmatch(regex, value, re.S) is not None
+
+
+def _match_host(patterns: list, req: dict) -> bool:
+    host = req["host"].lower()
+    return any(isinstance(p, str) and _glob(p.lower(), host, ".") for p in patterns)
+
+
+def _match_path(patterns: list, req: dict) -> bool:
+    path = req["path"].lower()
+    for pattern in patterns:
+        if not isinstance(pattern, str):
+            continue
+        pattern = pattern.lower()
+        if pattern.endswith("*") and pattern.count("*") == 1 or pattern.startswith("*") and pattern.count("*") == 1:
+            if _glob(pattern, path):
+                return True
+        elif _glob(pattern, path, "/"):
+            return True
+    return False
+
+
+def _match_method(methods: list, req: dict) -> bool:
+    return req["method"] in methods
+
+
+def _match_header(fields: dict, req: dict) -> bool:
+    for name, wanted in fields.items():
+        values = req["headers"].get(name.lower())
+        if not wanted or values is None or not any(_glob(w, v) for w in wanted for v in values):
+            return False
+    return True
+
+
+def _match_remote_ip(spec: dict, req: dict) -> bool:
+    if not req["remote_ip"]:
+        return False
+    ip = ip_address(req["remote_ip"])
+    for cidr in spec.get("ranges") or []:
+        try:
+            if ip in ip_network(cidr, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _match_set(matchers: dict, req: dict, unsupported: set) -> bool:
+    ok = True
+    for name, spec in matchers.items():
+        if name == "not":
+            ok = ok and not any(_match_set(s, req, unsupported) for s in spec or [] if isinstance(s, dict))
+        elif name in SUPPORTED:
+            fn = {"host": _match_host, "path": _match_path, "method": _match_method,
+                  "header": _match_header, "remote_ip": _match_remote_ip}[name]
+            ok = ok and bool(fn(spec or ([] if name != "header" else {}), req))
+        else:
+            unsupported.add(name)
+            ok = False
+    return ok
+
+
+def _summary(handler: dict) -> dict[str, Any]:
+    out = {"handler": handler.get("handler")}
+    for key in ("upstreams", "status_code", "uri", "headers", "root"):
+        if key in handler:
+            out[key] = handler[key]
+    return out
+
+
+def _walk(routes: list, req: dict, state: dict, chain: list, depth: int) -> bool:
+    """Returns True when a terminal route stopped evaluation."""
+    if depth > _DEPTH:
+        state["complete"] = False
+        return True
+    for index, route in enumerate(routes):
+        if not isinstance(route, dict):
+            continue
+        sets = [s for s in route.get("match") or [] if isinstance(s, dict)]
+        if sets and not any(_match_set(s, req, state["unsupported"]) for s in sets):
+            continue
+        here = [*chain, index]
+        for handler in route.get("handle") or []:
+            if not isinstance(handler, dict):
+                continue
+            state["handlers"].append({"route": here, **_summary(handler)})
+            if handler.get("handler") in EFFECT_HANDLERS:
+                state["complete"] = False
+            if handler.get("handler") == "subroute" and _walk(handler.get("routes") or [], req, state, here, depth + 1):
+                return True
+            if handler.get("handler") == "reverse_proxy":
+                state["upstreams"] = handler.get("upstreams", [])
+        state["matched_routes"].append(here)
+        if route.get("terminal"):
+            return True
+    return False
+
+
+def trace_request(
+    config: dict, host: str, path: str, method: str = "GET",
+    headers: dict[str, str | list[str]] | None = None, remote_ip: str | None = None, server: str | None = None,
+) -> dict[str, Any]:
+    if remote_ip:
+        ip_address(remote_ip)  # ValueError on bad input
+    req = {
+        "host": host.rsplit(":", 1)[0] if not host.endswith("]") and host.count(":") == 1 else host,
+        "path": path, "method": method.upper(),
+        "headers": {k.lower(): [v] if isinstance(v, str) else list(v) for k, v in (headers or {}).items()},
+        "remote_ip": remote_ip,
+    }
+    servers = (((config.get("apps") or {}).get("http") or {}).get("servers") or {})
+    if server is not None and server not in servers:
+        raise ValueError(f"Unknown server {server!r}; known: {sorted(servers)}")
+    results = []
+    for name, srv in servers.items():
+        if server is not None and name != server or not isinstance(srv, dict):
+            continue
+        state = {"matched_routes": [], "handlers": [], "upstreams": None, "unsupported": set(), "complete": True}
+        _walk(srv.get("routes") or [], req, state, [], 0)
+        results.append({
+            "server": name, "listen": srv.get("listen", []), "matched_routes": state["matched_routes"],
+            "handlers": state["handlers"], "upstreams": state["upstreams"],
+            "complete": state["complete"] and not state["unsupported"],
+            "unsupported": sorted(state["unsupported"]),
+        })
+    return {"request": {**req, "headers": req["headers"]}, "servers": results}

@@ -155,11 +155,14 @@ class CaddyAdminClient:
                 validate_json_config(payload) if local_validation_enabled()
                 else {"valid": None, "stderr": "Enable CADDY_ENABLE_LOCAL_VALIDATION for trusted inputs."}
             )
+            findings = policy_findings(config)
+            existing = policy_findings(before)
+            new_findings = [finding for finding in findings if finding not in existing]
             result = {
                 "dry_run": True, "method": "POST", "path": path, "config": self._visible(config),
                 "etag": etag, "validation": validation if self.expose_secrets else redact_diagnostics(validation),
                 "warnings": warnings,
-                "policy_findings": policy_findings(config),
+                "policy_findings": findings, "new_findings": new_findings,
                 "changes": {
                     "added": sorted(config.keys() - before.keys()),
                     "removed": sorted(before.keys() - config.keys()),
@@ -272,6 +275,8 @@ class CaddyAdminClient:
         if isinstance(config, dict):
             servers = ((config.get("apps") or {}).get("http") or {}).get("servers") or {}
         for server_name, server in servers.items():
+            if not isinstance(server, dict):
+                raise CaddyAPIError("GET", "/config/", 200, "Unexpected server shape in config.")
             errors = server.get("errors") or {}
             collections = chain(
                 ((route, index, {}) for index, route in enumerate(server.get("routes") or [])),
@@ -280,6 +285,8 @@ class CaddyAdminClient:
                  for name, route in (server.get("named_routes") or {}).items()),
             )
             for route, route_idx, source in collections:
+                if not isinstance(route, dict):
+                    raise CaddyAPIError("GET", "/config/", 200, "Unexpected route shape in config.")
                 for handler, hosts in _walk_handlers(route):
                     entry = {
                         "server": server_name, "route_index": route_idx,

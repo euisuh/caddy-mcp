@@ -14,6 +14,7 @@ from caddy_mcp.caddyfile import adapt_caddyfile, local_validation_enabled, valid
 from caddy_mcp.client import CaddyAdminClient, CaddyAPIError, ConfigMethod, diff_fleet
 from caddy_mcp.http import RequestBodyLimitMiddleware
 from caddy_mcp.policy import policy_findings
+from caddy_mcp.trace import trace_request
 from caddy_mcp.validation import bounded_json, redact, redact_diagnostics
 
 
@@ -41,7 +42,7 @@ def get_sse_middleware(port: int = 8000) -> list[Middleware]:
                 or authority.endswith(":") or parsed.port == 0):
             raise ValueError("MCP_ALLOWED_HOSTS must contain comma-separated hostnames or host:port entries")
         hosts.add(authority)
-    middleware = [Middleware(AllowedHostsMiddleware, hosts=hosts), Middleware(HealthCheckMiddleware)]
+    middleware = [Middleware(HealthCheckMiddleware), Middleware(AllowedHostsMiddleware, hosts=hosts)]
     token = os.environ.get("MCP_BEARER_TOKEN")
     if token:
         middleware.append(Middleware(BearerTokenAuthMiddleware, token=token))
@@ -54,7 +55,13 @@ def build_server() -> FastMCP:
     require_etag = _boolean_setting("CADDY_REQUIRE_ETAG", default=not read_only)
     local_validation = local_validation_enabled()
     expose_secrets = _boolean_setting("CADDY_EXPOSE_SECRETS")
-    client = CaddyAdminClient(os.environ.get("CADDY_ADMIN_URL"), expose_secrets=expose_secrets)
+    try:
+        timeout = float(os.environ.get("CADDY_ADMIN_TIMEOUT", "10"))
+        if not 0 < timeout < float("inf"):
+            raise ValueError
+    except ValueError:
+        raise SystemExit("CADDY_ADMIN_TIMEOUT must be a positive number of seconds") from None
+    client = CaddyAdminClient(os.environ.get("CADDY_ADMIN_URL"), timeout=timeout, expose_secrets=expose_secrets)
 
     @asynccontextmanager
     async def lifespan(_server):
@@ -85,6 +92,14 @@ def build_server() -> FastMCP:
     def get_upstream_health() -> list[dict[str, Any]]:
         """Live reverse_proxy upstream status (address, in-flight requests, failures) via GET /reverse_proxy/upstreams."""
         return client.upstream_health()
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    def explain_request(
+        host: str, path: str, method: str = "GET", headers: dict[str, str | list[str]] | None = None,
+        remote_ip: str | None = None, server: str | None = None,
+    ) -> dict[str, Any]:
+        """Trace which live HTTP routes, handlers and upstreams a request would hit. Reports unsupported matchers."""
+        return client._visible(trace_request(client.get_config()["config"] or {}, host, path, method, headers, remote_ip, server))
 
     @mcp.resource("caddy://config")
     def config_resource() -> dict[str, Any]:
