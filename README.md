@@ -56,7 +56,7 @@ Opt-in local validation requires a POSIX shell and a `caddy` binary on `PATH`. M
 
 ## Request tracing
 
-`explain_request(host, path, method="GET", headers=None, remote_ip=None, server=None)` walks the live HTTP routes in order and returns the matched route indexes, the handlers that would run, and the last `reverse_proxy` upstreams. It understands `host`, `path`, `method`, `header`, `remote_ip` and `not` matchers, `subroute` nesting and `terminal` routes. Unsupported matchers (for example `expression`) and handlers that change later matching (`rewrite`, `vars`, `map`) set `complete: false` instead of guessing. Read-only; handler values are redacted unless `CADDY_EXPOSE_SECRETS=1`.
+`explain_request(host, path, method="GET", headers=None, remote_ip=None, server=None)` walks the live HTTP routes in order and returns the matched route indexes, the handlers that would run, and the `reverse_proxy` upstreams that would answer. Route `group`s (Caddyfile `handle`) run first match only, and responding handlers (`reverse_proxy`, `static_response`, `file_server`, `error`, `redir`, `templates`) end the trace. It understands `host`, `path`, `method`, `header`, `remote_ip` and `not` matchers, `subroute` nesting and `terminal` routes. Unsupported matchers (for example `expression`) and `remote_ip`/`header` matchers when no `remote_ip`/`headers` were supplied and handlers that change later matching (`rewrite`, `vars`, `map`) set `complete: false` instead of guessing. Read-only; handler values are redacted unless `CADDY_EXPOSE_SECRETS=1`.
 
 ## Fleet drift review
 

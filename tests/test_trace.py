@@ -1,5 +1,6 @@
 import pytest
 
+from caddy_mcp.client import CaddyAPIError
 from caddy_mcp.trace import trace_request
 
 PROXY_A = {"handler": "reverse_proxy", "upstreams": [{"dial": "a:80"}]}
@@ -42,7 +43,7 @@ def test_remote_ip_and_header():
 
 
 def test_unsupported_matcher_marks_incomplete():
-    r = trace(host="other.test", path="/x")
+    r = trace(host="other.test", path="/x", remote_ip="11.2.3.4", headers={"a": "b"})
     assert r["complete"] is False and r["unsupported"] == ["expression"]
 
 
@@ -51,3 +52,62 @@ def test_bad_input():
         trace_request(CONFIG, "h", "/", remote_ip="nope")
     with pytest.raises(ValueError):
         trace_request(CONFIG, "h", "/", server="missing")
+
+
+def _cfg(*routes):
+    return {"apps": {"http": {"servers": {"s": {"routes": list(routes)}}}}}
+
+
+def _t(cfg, **kw):
+    kw.setdefault("host", "example.com")
+    kw.setdefault("path", "/")
+    return trace_request(cfg, **kw)["servers"][0]
+
+
+def test_group_first_match_only():
+    cfg = _cfg(
+        {"group": "g0", "match": [{"path": ["/api/*"]}], "handle": [PROXY_A]},
+        {"group": "g0", "handle": [PROXY_B]},
+    )
+    r = _t(cfg, path="/api/x")
+    assert r["upstreams"] == [{"dial": "a:80"}] and r["matched_routes"] == [[0]]
+    assert _t(cfg, path="/other")["upstreams"] == [{"dial": "b:80"}]
+
+
+def test_responder_stops_trace():
+    r = _t(_cfg({"handle": [PROXY_A]}, {"handle": [PROXY_B]}))
+    assert r["upstreams"] == [{"dial": "a:80"}] and r["matched_routes"] == [[0]]
+
+
+def test_header_null_and_empty():
+    exists = _cfg({"match": [{"header": {"X-A": []}}], "handle": [PROXY_A]})
+    assert _t(exists, headers={"X-A": "1"})["matched_routes"] == [[0]]
+    assert _t(exists, headers={"X-B": "1"})["matched_routes"] == []
+    absent = _cfg({"match": [{"header": {"X-A": None}}], "handle": [PROXY_A]})
+    assert _t(absent, headers={"X-B": "1"})["matched_routes"] == [[0]]
+    assert _t(absent, headers={"X-A": "1"})["matched_routes"] == []
+
+
+def test_missing_inputs_flagged():
+    cfg = _cfg({"match": [{"remote_ip": {"ranges": ["10.0.0.0/8"]}}], "handle": [PROXY_A]},
+               {"match": [{"header": {"X-A": ["1"]}}], "handle": [PROXY_B]})
+    r = _t(cfg)
+    assert r["complete"] is False
+    assert r["unsupported"] == ["header (not supplied)", "remote_ip (not supplied)"]
+
+
+def test_path_contains_and_glob_chars():
+    def hit(pattern, path):
+        return bool(_t(_cfg({"match": [{"path": [pattern]}], "handle": [PROXY_A]}), path=path)["matched_routes"])
+    assert hit("*foo*", "/a/foo/b") and not hit("*foo*", "/a/bar")
+    assert hit("/a?c", "/abc") and not hit("/a?c", "/a/c")
+    assert hit("/[ab]x", "/bx") and not hit("/[^ab]x", "/bx")
+
+
+def test_ipv6_host_and_bad_servers():
+    cfg = _cfg({"match": [{"host": ["::1"]}], "handle": [PROXY_A]})
+    assert _t(cfg, host="[::1]:8443")["matched_routes"] == [[0]]
+    with pytest.raises(CaddyAPIError):
+        trace_request({"apps": {"http": {"servers": [1]}}}, "h", "/")
+    with pytest.raises(CaddyAPIError):
+        trace_request({"apps": {"http": {"servers": {"s": 1}}}}, "h", "/")

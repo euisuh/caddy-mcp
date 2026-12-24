@@ -9,17 +9,35 @@ from __future__ import annotations
 import re
 from ipaddress import ip_address, ip_network
 from typing import Any
+from urllib.parse import urlsplit
+
+from caddy_mcp.client import CaddyAPIError
 
 SUPPORTED = {"host", "path", "method", "header", "remote_ip", "not"}
 EFFECT_HANDLERS = {"rewrite", "vars", "map"}  # change later matching; not simulated
+# Handlers that write the response and never call the next handler.
+RESPONDERS = {"reverse_proxy", "static_response", "file_server", "error", "redir", "templates"}
 _DEPTH = 32
 
 
-def _glob(pattern: str, value: str, sep: str = "") -> bool:
-    regex = "".join(
-        "[^%s]*" % re.escape(sep) if ch == "*" and sep else ".*" if ch == "*" else re.escape(ch) for ch in pattern
-    )
-    return re.fullmatch(regex, value, re.S) is not None
+def _glob(pattern: str, value: str, sep: str = "", globs: bool = False) -> bool:
+    """`*` stops at `sep`; with `globs`, also Go path.Match `?` and `[...]`."""
+    star = "[^%s]*" % re.escape(sep) if sep else ".*"
+    out, i = [], 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "*":
+            out.append(star)
+        elif globs and ch == "?":
+            out.append("[^%s]" % re.escape(sep) if sep else ".")
+        elif globs and ch == "[" and (end := pattern.find("]", i + 2)) != -1:
+            body = pattern[i + 1:end]
+            out.append("[" + ("^" if body[0] == "^" else "") + re.sub(r"([\\\[\]])", r"\\\1", body.removeprefix("^")) + "]")
+            i = end
+        else:
+            out.append(re.escape(ch))
+        i += 1
+    return re.fullmatch("".join(out), value, re.S) is not None
 
 
 def _match_host(patterns: list, req: dict) -> bool:
@@ -33,10 +51,13 @@ def _match_path(patterns: list, req: dict) -> bool:
         if not isinstance(pattern, str):
             continue
         pattern = pattern.lower()
-        if pattern.endswith("*") and pattern.count("*") == 1 or pattern.startswith("*") and pattern.count("*") == 1:
-            if _glob(pattern, path):
+        if len(pattern) > 2 and pattern.startswith("*") and pattern.endswith("*") and pattern.count("*") == 2:
+            if pattern[1:-1] in path:
                 return True
-        elif _glob(pattern, path, "/"):
+        elif pattern.endswith("*") and pattern.count("*") == 1 or pattern.startswith("*") and pattern.count("*") == 1:
+            if _glob(pattern, path, globs=True):
+                return True
+        elif _glob(pattern, path, "/", globs=True):
             return True
     return False
 
@@ -48,7 +69,13 @@ def _match_method(methods: list, req: dict) -> bool:
 def _match_header(fields: dict, req: dict) -> bool:
     for name, wanted in fields.items():
         values = req["headers"].get(name.lower())
-        if not wanted or values is None or not any(_glob(w, v) for w in wanted for v in values):
+        if wanted is None:  # null: header must be absent
+            ok = values is None
+        elif wanted == []:  # empty list: header must exist
+            ok = values is not None
+        else:
+            ok = values is not None and any(_glob(w, v) for w in wanted for v in values)
+        if not ok:
             return False
     return True
 
@@ -69,6 +96,10 @@ def _match_remote_ip(spec: dict, req: dict) -> bool:
 def _match_set(matchers: dict, req: dict, unsupported: set) -> bool:
     ok = True
     for name, spec in matchers.items():
+        if ok and name == "remote_ip" and not req["remote_ip"]:
+            unsupported.add("remote_ip (not supplied)")
+        elif ok and name == "header" and not req["headers"]:
+            unsupported.add("header (not supplied)")
         if name == "not":
             ok = ok and not any(_match_set(s, req, unsupported) for s in spec or [] if isinstance(s, dict))
         elif name in SUPPORTED:
@@ -94,13 +125,20 @@ def _walk(routes: list, req: dict, state: dict, chain: list, depth: int) -> bool
     if depth > _DEPTH:
         state["complete"] = False
         return True
+    seen_groups: set = set()
     for index, route in enumerate(routes):
         if not isinstance(route, dict):
+            continue
+        group = route.get("group")
+        if group is not None and group in seen_groups:
             continue
         sets = [s for s in route.get("match") or [] if isinstance(s, dict)]
         if sets and not any(_match_set(s, req, state["unsupported"]) for s in sets):
             continue
+        if group is not None:
+            seen_groups.add(group)
         here = [*chain, index]
+        responded = False
         for handler in route.get("handle") or []:
             if not isinstance(handler, dict):
                 continue
@@ -111,8 +149,11 @@ def _walk(routes: list, req: dict, state: dict, chain: list, depth: int) -> bool
                 return True
             if handler.get("handler") == "reverse_proxy":
                 state["upstreams"] = handler.get("upstreams", [])
+            if handler.get("handler") in RESPONDERS:
+                responded = True
+                break
         state["matched_routes"].append(here)
-        if route.get("terminal"):
+        if responded or route.get("terminal"):
             return True
     return False
 
@@ -124,17 +165,21 @@ def trace_request(
     if remote_ip:
         ip_address(remote_ip)  # ValueError on bad input
     req = {
-        "host": host.rsplit(":", 1)[0] if not host.endswith("]") and host.count(":") == 1 else host,
+        "host": urlsplit("//" + host).hostname or host,
         "path": path, "method": method.upper(),
         "headers": {k.lower(): [v] if isinstance(v, str) else list(v) for k, v in (headers or {}).items()},
         "remote_ip": remote_ip,
     }
-    servers = (((config.get("apps") or {}).get("http") or {}).get("servers") or {})
+    servers = ((config.get("apps") or {}).get("http") or {}).get("servers")
+    if servers is None:
+        servers = {}
+    if not isinstance(servers, dict) or any(not isinstance(v, dict) for v in servers.values()):
+        raise CaddyAPIError("GET", "/config/", 200, "Unexpected server shape in config.")
     if server is not None and server not in servers:
         raise ValueError(f"Unknown server {server!r}; known: {sorted(servers)}")
     results = []
     for name, srv in servers.items():
-        if server is not None and name != server or not isinstance(srv, dict):
+        if server is not None and name != server:
             continue
         state = {"matched_routes": [], "handlers": [], "upstreams": None, "unsupported": set(), "complete": True}
         _walk(srv.get("routes") or [], req, state, [], 0)

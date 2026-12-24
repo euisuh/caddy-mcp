@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added `explain_request`, an offline route tracer for live HTTP config (host, path, method, header, remote_ip, not matchers; route groups; responder handlers). Unsupported matchers and unsupplied inputs mark the trace incomplete.
+- Added `lint_config`, `caddy://config` and `caddy://upstreams` resources, and `diff_fleet`.
+
 ## 0.2.0
 
 - Added config previews, ETag-guarded writes, admin endpoint protection, and structured config drift previews.

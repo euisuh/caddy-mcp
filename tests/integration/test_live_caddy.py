@@ -313,3 +313,45 @@ async def test_guarded_mcp_session(live_caddy, monkeypatch):
         with pytest.raises(ToolError, match="412.*Config changed since read"):
             await mcp.call_tool("patch_config", apply)
         print("patch_config replay → 412 stale ETag")
+
+
+def test_explain_request_matches_adapted_caddyfile():
+    from caddy_mcp.trace import trace_request
+
+    result = adapt_caddyfile("""
+{
+    admin off
+    auto_https off
+}
+http://example.com {
+    handle /api/* {
+        reverse_proxy api:80
+    }
+    handle_path /static/* {
+        reverse_proxy static:80
+    }
+    redir /old /new
+    handle {
+        reverse_proxy web:80
+    }
+}
+http://routed.example {
+    route /r/* {
+        reverse_proxy routed:80
+    }
+    route {
+        reverse_proxy fallback:80
+    }
+}
+""")
+    config = result["config"]
+
+    def upstream(path, host="example.com"):
+        server = trace_request(config, host, path)["servers"][0]
+        return server["upstreams"] and server["upstreams"][0]["dial"], server["handlers"][-1]["handler"]
+
+    assert upstream("/api/x") == ("api:80", "reverse_proxy")
+    assert upstream("/static/a.css")[0] == "static:80"
+    assert upstream("/r/x", "routed.example")[0] == "routed:80"  # route stops at first responder
+    assert upstream("/other")[0] == "web:80"
+    assert upstream("/old") == (None, "static_response")
