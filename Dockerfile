@@ -2,7 +2,7 @@ FROM caddy:2.11.9 AS caddy
 # Copy only the executable bytes so Caddy can run with --cap-drop ALL.
 RUN install -m 0755 /usr/bin/caddy /tmp/caddy
 
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 WORKDIR /app
 RUN groupadd -r caddymcp && useradd -r -g caddymcp caddymcp
